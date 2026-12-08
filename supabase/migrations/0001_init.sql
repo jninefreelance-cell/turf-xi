@@ -851,6 +851,13 @@ begin
     return 'Both captains must be marked IN for this week.';
   end if;
 
+  -- The group needs a real pool before the week advances to team selection.
+  -- count_available_players() is the same helper assign_captains() uses, so a
+  -- direct admin status update is held to the identical threshold.
+  if public.count_available_players(p_week_id) < 10 then
+    return 'At least 10 active players must be marked IN before captains are assigned.';
+  end if;
+
   return null;
 end;
 $$;
@@ -885,6 +892,24 @@ begin
 
   if v_teams <> 2 then
     return 'Exactly two teams are required before confirming.';
+  end if;
+
+  -- A captain leads the side however their member row is flagged, so their own
+  -- availability is checked here, from teams and players, instead of through
+  -- team_members where a substitute row would hide it.
+  if exists (
+    select 1
+      from public.teams t
+      join public.players p on p.id = t.captain_player_id
+      left join public.availability a
+        on a.week_id = p_week_id
+       and a.player_id = t.captain_player_id
+     where t.week_id = p_week_id
+       and (p.group_id <> v_group
+        or not p.active
+        or coalesce(a.status, 'out') <> 'in')
+  ) then
+    return 'Both captains must be active players of this group marked IN for this week.';
   end if;
 
   if exists (
@@ -971,6 +996,7 @@ declare
   v_status_changed boolean;
   v_timestamps_ok boolean;
   v_reason text;
+  v_locked_status text;
 begin
   if tg_op = 'INSERT' then
     if new.status <> 'poll_open' then
@@ -985,6 +1011,26 @@ begin
       raise exception 'Only the group admin can open a poll.';
     end if;
     return new;
+  end if;
+
+  -- The workflow RPCs serialize on this per-week advisory lock. The guard takes
+  -- the identical key before it reads any mutable workflow state, so a direct
+  -- admin update cannot interleave with assign_captains(), clear_captains(),
+  -- freeze_week() or save_match_result(). Transaction-level advisory locks are
+  -- re-entrant, so an RPC that already holds the lock and then fires this guard
+  -- on its own status write simply re-acquires the same key.
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || old.id::text));
+
+  -- OLD is the statement's snapshot. Re-read the week now that the lock is held
+  -- and refuse to validate a row that another request already moved.
+  select w.status into v_locked_status from public.weeks w where w.id = old.id;
+
+  if v_locked_status is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if v_locked_status <> old.status then
+    raise exception 'This week changed while it was being updated. Reload and try again.';
   end if;
 
   if tg_op = 'DELETE' then
