@@ -233,9 +233,20 @@ describe('week workflow lock ordering', () => {
     expect(body).toContain('Only the assigned scorer or the admin can save this result.');
   });
 
-  it('serialises availability and team writes on the same week lock', () => {
-    expect(fn('guard_availability_write')).toContain(`${LOCK}new.week_id::text));`);
-    expect(fn('guard_team_member_write')).toContain(`${LOCK}v_week::text));`);
+  it('never takes the week gate inside a row trigger', () => {
+    // PostgreSQL locks the target row before a BEFORE row trigger runs, so a
+    // lock taken there would be acquired after a row lock and invert against
+    // the RPCs that take the gate first.
+    for (const name of [
+      'guard_week_update',
+      'guard_availability_write',
+      'guard_team_member_write',
+    ]) {
+      const body = fn(name);
+      expect(body).not.toContain('pg_advisory');
+      // Triggers lock only implicitly: they never issue their own row lock.
+      expect(body.toLowerCase()).not.toContain('for update');
+    }
   });
 });
 
@@ -923,7 +934,6 @@ describe('direct update bypass guards', () => {
 
 describe('week concurrency and captain eligibility', () => {
   const weekGuard = () => fn('guard_week_update');
-  const guardLock = `perform pg_advisory_xact_lock(${LOCK}old.id::text));`;
 
   it('requires ten IN players on the direct captain-assignment path too', () => {
     const validator = fn('validate_captains_assignment');
@@ -953,50 +963,42 @@ describe('week concurrency and captain eligibility', () => {
     );
   });
 
-  it('takes the shared per-week lock before reading workflow state', () => {
-    const body = weekGuard();
+  it('takes the week gate as the first lock in every workflow RPC', () => {
+    for (const name of WORKFLOW_FUNCTIONS) {
+      const body = fn(name);
+      const gate = indexOfOrFail(body, LOCK);
 
-    expect(body).toContain(guardLock);
-
-    const lockAt = indexOfOrFail(body, guardLock);
-    expect(lockAt).toBeLessThan(indexOfOrFail(body, 'select w.status into v_locked_status'));
-    expect(lockAt).toBeLessThan(indexOfOrFail(body, "if tg_op = 'DELETE' then"));
-    expect(lockAt).toBeLessThan(indexOfOrFail(body, 'v_status_changed := new.status <> old.status;'));
-    expect(lockAt).toBeLessThan(
-      indexOfOrFail(body, 'v_reason := public.validate_captains_assignment'),
-    );
-    expect(lockAt).toBeLessThan(indexOfOrFail(body, 'v_reason := public.validate_week_freeze'));
+      // No row lock and no write may precede the gate, or the order inverts.
+      const rowLock = body.toLowerCase().indexOf('for update');
+      if (rowLock >= 0) expect(gate).toBeLessThan(rowLock);
+      for (const dml of ['delete from public.', 'update public.', 'insert into public.']) {
+        const at = body.indexOf(dml);
+        if (at >= 0) expect(gate).toBeLessThan(at);
+      }
+    }
   });
 
-  it('re-reads the week under the lock and refuses a moved row', () => {
-    const body = weekGuard();
-    const lockAt = indexOfOrFail(body, guardLock);
-    const reReadAt = indexOfOrFail(
-      body,
-      'select w.status into v_locked_status from public.weeks w where w.id = old.id;',
-    );
+  it('locks rows in one canonical order inside freeze_week', () => {
+    const body = fn('freeze_week');
+    const gate = indexOfOrFail(body, LOCK);
+    const teams = indexOfOrFail(body, 'order by t.id\n      for update;');
+    const members = indexOfOrFail(body, 'for update of tm;');
+    const availability = body.lastIndexOf('for update;');
 
-    expect(reReadAt).toBeGreaterThan(lockAt);
-    expect(reReadAt).toBeLessThan(
-      indexOfOrFail(body, 'v_status_changed := new.status <> old.status;'),
-    );
-    expect(body).toContain('if v_locked_status <> old.status then');
-    expect(body).toContain(
-      "raise exception 'This week changed while it was being updated. Reload and try again.';",
-    );
+    expect(gate).toBeLessThan(teams);
+    expect(teams).toBeLessThan(members);
+    expect(members).toBeLessThan(availability);
+
+    // Members are locked through their team, in a deterministic order.
+    expect(body).toContain('join public.teams t on t.id = tm.team_id');
+    expect(body).toContain('order by tm.team_id, tm.player_id');
   });
 
-  it('keeps every week path on one lock key so ordering cannot invert', () => {
-    const bodies = [
-      weekGuard(),
-      ...WORKFLOW_FUNCTIONS.map((name) => fn(name)),
-      fn('guard_availability_write'),
-      fn('guard_team_member_write'),
-    ];
-
-    for (const body of bodies) {
+  it('keeps the gate on one key across every workflow RPC', () => {
+    for (const name of WORKFLOW_FUNCTIONS) {
+      const body = fn(name);
       expect(body).toContain(`perform pg_advisory_xact_lock(${LOCK}`);
-      // One key only: no path takes a second, different week lock.
+      // One key only: no blocking, session-level second week lock.
       expect(body).not.toContain("pg_advisory_lock(hashtext('turfxi:week:");
     }
   });
