@@ -20,7 +20,7 @@ const INVITE_ROLES: Role[] = ['player', 'captain', 'scorer'];
 const ALL_ROLES: Role[] = ['admin', 'captain', 'player', 'scorer'];
 
 export default function Admin() {
-  const { api, session, snapshot, me, mutate, mode, modeLabel, notify, signOut } = useApp();
+  const { session, snapshot, me, mutate, mode, modeLabel, notify, signOut } = useApp();
   const [inviteRole, setInviteRole] = useState<Role>('player');
   const [newPlayer, setNewPlayer] = useState('');
   const [groupName, setGroupName] = useState(snapshot?.group.name ?? '');
