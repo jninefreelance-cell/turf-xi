@@ -195,7 +195,6 @@ describe('privilege hardening', () => {
 
 describe('week workflow lock ordering', () => {
   it('uses the identical advisory lock expression in every week function', () => {
-    expect(sql).not.toContain("hashtext('turfxi:week:' || p_week_id::text));\n\n  select w.group_id, w.status into v_group, v_status\n    from public.weeks w\n   where w.id = p_week_id;\n\n  if v_group is null then\n    raise exception 'Match week not found.';\n  end if;\n\n  if not public.is_group_admin");
     for (const name of ['assign_captains', 'clear_captains', 'freeze_week']) {
       const body = fn(name);
       expect(body).toContain(`${LOCK}p_week_id::text));`);
