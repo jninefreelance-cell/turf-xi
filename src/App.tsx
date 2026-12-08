@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AppProvider, useApp } from './lib/store';
 import Auth from './screens/Auth';
 import Onboarding from './screens/Onboarding';
@@ -134,9 +134,11 @@ function Loading() {
 
 function Shell() {
   const { status, me, session } = useApp();
+  const location = useLocation();
 
   if (status === 'loading') return <Loading />;
   if (status === 'signed-out') {
+    if (location.pathname !== '/login') return <Navigate to="/login" replace />;
     return (
       <>
         <Auth />
@@ -145,12 +147,16 @@ function Shell() {
     );
   }
   if (status === 'onboarding') {
+    if (location.pathname !== '/join') return <Navigate to="/join" replace />;
     return (
       <>
         <Onboarding />
         <Toast />
       </>
     );
+  }
+  if (location.pathname === '/login' || location.pathname === '/join') {
+    return <Navigate to="/" replace />;
   }
 
   return (
