@@ -377,6 +377,16 @@ as $$
      and p.group_id = w.group_id;
 $$;
 
+-- Team names come from the captain's name.
+create or replace function public.team_name_for(p_name text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select coalesce(nullif(trim(p_name), ''), 'Captain') || '''s XI';
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Guard triggers
 -- ---------------------------------------------------------------------------
@@ -582,6 +592,7 @@ declare
   v_group uuid;
   v_status text;
   v_player_group uuid;
+  v_player_active boolean;
   v_vote text;
   v_other uuid;
 begin
@@ -632,7 +643,7 @@ begin
     end if;
   end if;
 
-  select p.group_id, p.active into v_player_group, v_vote
+  select p.group_id, p.active into v_player_group, v_player_active
     from public.players p
    where p.id = new.player_id;
 
@@ -640,7 +651,7 @@ begin
     raise exception 'The player must belong to this group.';
   end if;
 
-  if not v_vote then
+  if not v_player_active then
     raise exception 'Inactive players cannot be selected.';
   end if;
 
@@ -808,6 +819,9 @@ begin
     if old.status = 'completed' then
       raise exception 'A completed week cannot be reopened.';
     end if;
+    if old.status = 'frozen' and new.status not in ('frozen', 'completed') then
+      raise exception 'A confirmed week cannot be reopened.';
+    end if;
     return new;
   end if;
 
@@ -894,6 +908,11 @@ begin
     return new;
   end if;
 
+  -- A completed match is immutable for everyone, admin included.
+  if old.status = 'completed' then
+    raise exception 'A completed match can no longer be changed.';
+  end if;
+
   if not public.is_group_admin(v_group) then
     if not public.is_week_scorer(old.week_id) then
       raise exception 'Only the assigned scorer or the admin can change this match.';
@@ -969,7 +988,26 @@ begin
     return new;
   end if;
 
-  raise exception 'Invitations cannot be edited. Revoke and create a new one.';
+  -- The only permitted update is a one-time redemption by the joining user:
+  -- every setup column must stay byte-identical.
+  if new.id <> old.id
+     or new.group_id <> old.group_id
+     or new.code <> old.code
+     or new.role <> old.role
+     or new.created_by <> old.created_by
+     or new.expires_at <> old.expires_at then
+    raise exception 'Invitations cannot be edited. Revoke and create a new one.';
+  end if;
+
+  if old.used_by is not null then
+    raise exception 'That invitation has already been used.';
+  end if;
+
+  if new.used_by is distinct from auth.uid() or new.used_at is null then
+    raise exception 'An invitation can only be redeemed by the joining user.';
+  end if;
+
+  return new;
 end;
 $$;
 
@@ -1728,13 +1766,19 @@ begin
 
   perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_match.week_id::text));
 
-  select m.*, w.status into v_match, v_week_status
-    from public.matches m
-    join public.weeks w on w.id = m.week_id
-   where m.id = p_match_id;
+  -- Re-read after the lock: the teams, scorer or week status may have changed.
+  select * into v_match from public.matches m where m.id = p_match_id;
 
   if v_match.id is null then
     raise exception 'Match not found.';
+  end if;
+
+  select w.status into v_week_status
+    from public.weeks w
+   where w.id = v_match.week_id;
+
+  if v_week_status is null then
+    raise exception 'Match week not found.';
   end if;
 
   if not (
@@ -1759,8 +1803,13 @@ begin
     raise exception 'A match result is required.';
   end if;
 
-  if (p_result ->> 'teamAId')::uuid is distinct from v_match.team_a_id
-     or (p_result ->> 'teamBId')::uuid is distinct from v_match.team_b_id then
+  if p_result ? 'teamAId'
+     and (p_result ->> 'teamAId')::uuid is distinct from v_match.team_a_id then
+    raise exception 'The result does not match the confirmed teams.';
+  end if;
+
+  if p_result ? 'teamBId'
+     and (p_result ->> 'teamBId')::uuid is distinct from v_match.team_b_id then
     raise exception 'The result does not match the confirmed teams.';
   end if;
 
@@ -1817,6 +1866,7 @@ revoke all on function public.is_team_captain(uuid) from public, anon;
 revoke all on function public.is_week_scorer(uuid) from public, anon;
 revoke all on function public.week_is_editable(uuid) from public, anon;
 revoke all on function public.count_available_players(uuid) from public, anon;
+revoke all on function public.team_name_for(text) from public, anon;
 
 grant execute on function public.current_player_id() to authenticated;
 grant execute on function public.current_group_id() to authenticated;
@@ -1831,6 +1881,7 @@ grant execute on function public.is_team_captain(uuid) to authenticated;
 grant execute on function public.is_week_scorer(uuid) to authenticated;
 grant execute on function public.week_is_editable(uuid) to authenticated;
 grant execute on function public.count_available_players(uuid) to authenticated;
+grant execute on function public.team_name_for(text) to authenticated;
 
 -- Trigger functions are never callable by API users, not even signed-in ones.
 revoke all on function public.handle_new_user() from public, anon, authenticated;
