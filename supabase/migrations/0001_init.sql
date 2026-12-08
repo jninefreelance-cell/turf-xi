@@ -787,6 +787,178 @@ $$;
 
 revoke all on function public.match_has_result(jsonb) from public, anon;
 
+-- The two status changes that advance a week's workflow are reachable by a
+-- direct admin UPDATE as well as by the workflow RPC. These validators re-read
+-- the tables and check the state the transition produces, so a direct update
+-- must satisfy exactly the same rules as assign_captains() and freeze_week().
+
+-- poll_open -> captains_set: exactly two teams for the week, two different
+-- captains, both active players of the week's group and both marked IN.
+create or replace function public.validate_captains_assignment(p_week_id uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group uuid;
+  v_teams integer;
+  v_captains integer;
+  v_in integer;
+begin
+  select w.group_id into v_group from public.weeks w where w.id = p_week_id;
+
+  if v_group is null then
+    return 'Match week not found.';
+  end if;
+
+  select count(*) into v_teams
+    from public.teams t
+   where t.week_id = p_week_id;
+
+  if v_teams <> 2 then
+    return 'Exactly two teams are required before assigning captains.';
+  end if;
+
+  select count(distinct t.captain_player_id) into v_captains
+    from public.teams t
+   where t.week_id = p_week_id;
+
+  if v_captains <> 2 then
+    return 'Both captains must be different players.';
+  end if;
+
+  select count(*) into v_captains
+    from public.teams t
+    join public.players p on p.id = t.captain_player_id
+   where t.week_id = p_week_id
+     and p.group_id = v_group
+     and p.active;
+
+  if v_captains <> 2 then
+    return 'Both captains must be active players in this group.';
+  end if;
+
+  select count(*) into v_in
+    from public.teams t
+    left join public.availability a
+      on a.week_id = p_week_id
+     and a.player_id = t.captain_player_id
+   where t.week_id = p_week_id
+     and coalesce(a.status, 'out') = 'in';
+
+  if v_in <> 2 then
+    return 'Both captains must be marked IN for this week.';
+  end if;
+
+  return null;
+end;
+$$;
+
+revoke all on function public.validate_captains_assignment(uuid) from public, anon, authenticated;
+
+-- captains_set -> frozen: exactly two teams, each captain selected in their own
+-- team, only active IN players fielded, at least five fielded per team, equal
+-- fielded sizes, and no player in both teams.
+create or replace function public.validate_week_freeze(p_week_id uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group uuid;
+  v_teams integer;
+  v_first uuid;
+  v_a integer;
+  v_b integer;
+begin
+  select w.group_id into v_group from public.weeks w where w.id = p_week_id;
+
+  if v_group is null then
+    return 'Match week not found.';
+  end if;
+
+  select count(*) into v_teams
+    from public.teams t
+   where t.week_id = p_week_id;
+
+  if v_teams <> 2 then
+    return 'Exactly two teams are required before confirming.';
+  end if;
+
+  if exists (
+    select 1
+      from public.teams t
+     where t.week_id = p_week_id
+       and not exists (
+         select 1
+           from public.team_members tm
+          where tm.team_id = t.id
+            and tm.player_id = t.captain_player_id
+       )
+  ) then
+    return 'Each captain must be selected in their own team before confirming.';
+  end if;
+
+  if exists (
+    select 1
+      from public.team_members tm
+      join public.teams t on t.id = tm.team_id
+     where t.week_id = p_week_id
+     group by tm.player_id
+    having count(distinct tm.team_id) > 1
+  ) then
+    return 'A player cannot be in both teams.';
+  end if;
+
+  if exists (
+    select 1
+      from public.team_members tm
+      join public.teams t on t.id = tm.team_id
+      join public.players p on p.id = tm.player_id
+      left join public.availability a
+        on a.week_id = p_week_id
+       and a.player_id = tm.player_id
+     where t.week_id = p_week_id
+       and not tm.is_substitute
+       and (p.group_id <> v_group
+        or not p.active
+        or coalesce(a.status, 'out') <> 'in')
+  ) then
+    return 'Only active players marked IN can be fielded.';
+  end if;
+
+  select min(t.id) into v_first
+    from public.teams t
+   where t.week_id = p_week_id;
+
+  select count(*) into v_a
+    from public.team_members tm
+   where tm.team_id = v_first
+     and not tm.is_substitute;
+
+  select count(*) into v_b
+    from public.team_members tm
+    join public.teams t on t.id = tm.team_id
+   where t.week_id = p_week_id
+     and t.id <> v_first
+     and not tm.is_substitute;
+
+  if v_a < 5 or v_b < 5 then
+    return 'Each team needs at least 5 fielded players.';
+  end if;
+
+  if v_a <> v_b then
+    return 'Both teams must field the same number of players.';
+  end if;
+
+  return null;
+end;
+$$;
+
+revoke all on function public.validate_week_freeze(uuid) from public, anon, authenticated;
+
 create or replace function public.guard_week_update()
 returns trigger
 language plpgsql
@@ -798,6 +970,7 @@ declare
   v_match public.matches;
   v_status_changed boolean;
   v_timestamps_ok boolean;
+  v_reason text;
 begin
   if tg_op = 'INSERT' then
     if new.status <> 'poll_open' then
@@ -927,6 +1100,25 @@ begin
   end if;
 
   v_admin := public.is_group_admin(old.group_id);
+
+  -- A status change is a workflow step, so the state it produces must satisfy
+  -- that step's rules. This runs before the role gate, so a direct admin update
+  -- gets exactly the validation assign_captains() and freeze_week() perform.
+  if v_status_changed then
+    if new.status = 'captains_set' then
+      v_reason := public.validate_captains_assignment(old.id);
+
+      if v_reason is not null then
+        raise exception '%', v_reason;
+      end if;
+    elsif new.status = 'frozen' then
+      v_reason := public.validate_week_freeze(old.id);
+
+      if v_reason is not null then
+        raise exception '%', v_reason;
+      end if;
+    end if;
+  end if;
 
   if not v_admin and not public.is_week_scorer(old.id) then
     raise exception 'Only the group admin can change this week.';
@@ -1673,10 +1865,12 @@ begin
   delete from public.matches where week_id = p_week_id;
   delete from public.teams where week_id = p_week_id;
 
+  -- Exactly one captain pair per group: the new pair takes the role and any
+  -- earlier captain (a reassignment) is demoted in the same statement.
   update public.players p
-     set role = 'captain'
-   where p.id = any (v_ids)
-     and p.group_id = v_group;
+     set role = case when p.id = any (v_ids) then 'captain' else 'player' end
+   where p.group_id = v_group
+     and (p.id = any (v_ids) or p.role = 'captain');
 
   select array_agg(public.team_name_for(p.name) order by p.name) into v_names
     from public.players p
@@ -1708,9 +1902,15 @@ begin
   values (v_group, p_week_id, v_a, v_b)
   on conflict (week_id) do nothing;
 
+  -- The status change comes last: the guard validates the finished state.
   update public.weeks w
      set status = 'captains_set', captains_set_at = now()
-   where w.id = p_week_id;
+   where w.id = p_week_id
+     and w.status in ('poll_open', 'captains_set');
+
+  if not found then
+    raise exception 'Teams are already confirmed for this week.';
+  end if;
 end;
 $$;
 
@@ -1752,12 +1952,19 @@ begin
   end if;
 
   delete from public.matches where week_id = p_week_id;
-  delete from public.teams where week_id = p_week_id;
 
+  -- Only the pair being reset loses the captain role; an unrelated captain
+  -- keeps theirs.
   update public.players p
      set role = 'player'
    where p.group_id = v_group
-     and p.role = 'captain';
+     and p.id in (
+       select t.captain_player_id
+         from public.teams t
+        where t.week_id = p_week_id
+     );
+
+  delete from public.teams where week_id = p_week_id;
 
   update public.weeks w
      set status = 'poll_open', captains_set_at = null
@@ -1779,6 +1986,7 @@ declare
   v_a integer;
   v_b integer;
   v_team record;
+  v_reason text;
 begin
   if v_uid is null then
     raise exception 'You must be signed in.';
@@ -1852,13 +2060,12 @@ begin
     raise exception 'Both teams must field the same number of players.';
   end if;
 
-  update public.weeks w
-     set status = 'frozen', frozen_at = now()
-   where w.id = p_week_id
-     and w.status = 'captains_set';
+  -- The table guard runs the same rules on the status change itself, so a
+  -- direct update cannot freeze a week that does not meet them.
+  v_reason := public.validate_week_freeze(p_week_id);
 
-  if not found then
-    raise exception 'Teams are already confirmed for this week.';
+  if v_reason is not null then
+    raise exception '%', v_reason;
   end if;
 
   -- Confirming must never create a second match for the week.
@@ -1868,6 +2075,16 @@ begin
    where t.week_id = p_week_id
   having count(*) = 2
   on conflict (week_id) do nothing;
+
+  -- The freeze comes last: the guard validates the confirmed state.
+  update public.weeks w
+     set status = 'frozen', frozen_at = now()
+   where w.id = p_week_id
+     and w.status = 'captains_set';
+
+  if not found then
+    raise exception 'Teams are already confirmed for this week.';
+  end if;
 end;
 $$;
 

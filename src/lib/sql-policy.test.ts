@@ -478,6 +478,81 @@ describe('week status transitions', () => {
   });
 });
 
+describe('direct status updates cannot skip workflow validation', () => {
+  const guard = () => fn('guard_week_update');
+
+  it('validates the produced week state before the role gate', () => {
+    const body = guard();
+    const gate = body.indexOf('v_admin := public.is_group_admin(old.group_id);');
+    expect(gate).toBeGreaterThan(-1);
+    expect(body).toContain('if v_status_changed then');
+    expect(body).toContain('v_reason := public.validate_captains_assignment(old.id);');
+    expect(body).toContain('v_reason := public.validate_week_freeze(old.id);');
+    // The state check runs first, so an admin gets no shortcut past it.
+    expect(body.indexOf('validate_captains_assignment')).toBeLessThan(gate);
+    expect(body.indexOf('validate_week_freeze')).toBeLessThan(gate);
+  });
+
+  it('requires exactly two different, active, IN captains for captains_set', () => {
+    const v = fn('validate_captains_assignment');
+    expect(v).toContain("'Exactly two teams are required before assigning captains.'");
+    expect(v).toContain("'Both captains must be different players.'");
+    expect(v).toContain("'Both captains must be active players in this group.'");
+    expect(v).toContain("'Both captains must be marked IN for this week.'");
+    expect(v).toContain('join public.players p on p.id = t.captain_player_id');
+    expect(v).toContain('p.group_id = v_group');
+    expect(v).toContain('p.active');
+    expect(v).toContain("coalesce(a.status, 'out') = 'in'");
+    expect(v).toContain('return null;');
+  });
+
+  it('requires two teams, captains in their own team, five fielded, equal sizes and no duplicates for frozen', () => {
+    const v = fn('validate_week_freeze');
+    expect(v).toContain("'Exactly two teams are required before confirming.'");
+    expect(v).toContain("'Each captain must be selected in their own team before confirming.'");
+    expect(v).toContain("'A player cannot be in both teams.'");
+    expect(v).toContain('having count(distinct tm.team_id) > 1');
+    expect(v).toContain("'Only active players marked IN can be fielded.'");
+    expect(v).toContain("'Each team needs at least 5 fielded players.'");
+    expect(v).toContain("'Both teams must field the same number of players.'");
+    expect(v).toContain('if v_a <> v_b then');
+    expect(v).toContain('not tm.is_substitute');
+    expect(v).toContain('return null;');
+  });
+
+  it('writes the week status only after the teams and members are final', () => {
+    const assign = fn('assign_captains');
+    expect(assign.indexOf("set status = 'captains_set'")).toBeGreaterThan(
+      assign.indexOf('insert into public.teams'),
+    );
+
+    const freeze = fn('freeze_week');
+    expect(freeze).toContain('v_reason := public.validate_week_freeze(p_week_id);');
+    expect(freeze.indexOf("set status = 'frozen'")).toBeGreaterThan(
+      freeze.indexOf('select count(*) into v_a'),
+    );
+    expect(freeze.indexOf("set status = 'frozen'")).toBeGreaterThan(
+      freeze.indexOf('insert into public.matches'),
+    );
+  });
+
+  it('keeps exactly one captain pair per group on reassignment and reset', () => {
+    expect(fn('assign_captains')).toContain("then 'captain' else 'player' end");
+
+    const clear = fn('clear_captains');
+    const demote = clear.indexOf("set role = 'player'");
+    expect(demote).toBeGreaterThan(-1);
+    expect(demote).toBeLessThan(clear.indexOf('delete from public.teams'));
+    expect(clear).toContain('where t.week_id = p_week_id');
+  });
+
+  it('still rejects ordinary users and keeps the RLS gate on weeks', () => {
+    expect(guard()).toContain("raise exception 'Only the group admin can change this week.'");
+    expect(policy('weeks_update')).toContain('public.is_group_admin');
+    expect(policy('weeks_update')).toContain('public.is_week_scorer(id)');
+  });
+});
+
 describe('group, invitation and membership escalation', () => {
   it('creates the admin player for a new group inside one function', () => {
     const body = fn('create_group');
