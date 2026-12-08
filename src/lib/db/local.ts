@@ -5,7 +5,6 @@ import type {
   Match,
   MatchResult,
   Player,
-  Role,
   Session,
   SignUpInput,
   Snapshot,
