@@ -6,30 +6,30 @@
 -- Security model
 --   * Every policy is scoped to the caller's group. No policy uses a blanket
 --     `true` check, and rows are never readable across groups.
---   * Week freeze is enforced twice: by RLS (week_is_editable) and by BEFORE
---     triggers. INSERT, UPDATE and DELETE on teams/team_members are all
---     rejected once a week is frozen or completed — for captains and admins.
---   * An availability row is pinned to one (week, player) pair by trigger and
---     the player must belong to the week's group, so a vote can never be moved
---     into another group's week, re-pointed at another player, or written after
---     the poll is closed.
---   * Team membership re-validates group, IN vote and single-team rules on
---     every write, and teams validate that their captain is in the week's group.
---   * Captains can only be assigned once 10 active players are IN for the week,
---     both captains must themselves be active members marked IN, and the whole
---     assignment runs under a week-level advisory lock so it is all-or-nothing.
---   * Confirmation refuses a team whose captain is not on its own sheet, and the
---     equal-sides / minimum-five rules still ignore substitutes.
---   * SECURITY DEFINER functions pin search_path; helper functions used by RLS
---     are executable by authenticated only, trigger functions are executable by
---     nobody, and workflow RPCs are revoked from anon and re-check the caller.
+--   * Week freeze is enforced three times: by RLS, by BEFORE triggers (which
+--     also cover SECURITY DEFINER RPCs, since those bypass RLS) and inside the
+--     workflow functions themselves.
+--   * Week transitions (captains, reset, freeze, result) all take the same
+--     advisory transaction lock:
+--         pg_advisory_xact_lock(hashtext('turfxi:week:' || <week>::text))
+--     and re-read the week row after acquiring it. Availability and team writes
+--     take the same lock, so a vote cannot slip in between the eligibility
+--     check and the writes of a captain assignment.
+--   * Workflow RPCs are SECURITY DEFINER with a pinned search_path. They
+--     validate auth.uid(), re-check the caller's role and the group owner
+--     inside the function, and are revoked from public/anon.
+--   * Only `authenticated` may touch application tables, and only with the
+--     verbs the app uses. `anon` has no table or routine access at all.
 -- ============================================================================
 
 create extension if not exists pgcrypto;
 
--- ---------------------------------------------------------------- profiles ---
+-- ---------------------------------------------------------------------------
+-- Profiles (mirror of auth.users, created by trigger)
+-- ---------------------------------------------------------------------------
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
+  email text,
   display_name text not null,
   created_at timestamptz not null default now()
 );
@@ -40,59 +40,82 @@ language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
+declare
+  v_name text;
 begin
-  insert into public.profiles (id, display_name)
-  values (
-    new.id,
-    coalesce(nullif(new.raw_user_meta_data ->> 'display_name', ''), split_part(new.email, '@', 1))
-  )
+  -- Never derive from a null email: a phone-only signup must still work.
+  v_name := coalesce(
+    nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
+    nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
+    'Player'
+  );
+
+  insert into public.profiles (id, email, display_name)
+  values (new.id, new.email, v_name)
   on conflict (id) do nothing;
+
   return new;
 end;
 $$;
 
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
-  after insert on auth.users
-  for each row execute function public.handle_new_user();
+after insert on auth.users
+for each row execute function public.handle_new_user();
 
--- ------------------------------------------------------------------ groups ---
+-- ---------------------------------------------------------------------------
+-- Groups and players
+-- ---------------------------------------------------------------------------
 create table if not exists public.groups (
   id uuid primary key default gen_random_uuid(),
-  name text not null check (length(trim(name)) between 1 and 60),
-  created_by uuid not null references public.profiles (id),
+  name text not null check (length(trim(name)) between 2 and 60),
+  created_by uuid not null references auth.users (id) on delete cascade,
   created_at timestamptz not null default now()
 );
 
--- ----------------------------------------------------------------- players ---
 create table if not exists public.players (
   id uuid primary key default gen_random_uuid(),
   group_id uuid not null references public.groups (id) on delete cascade,
-  user_id uuid references public.profiles (id) on delete set null,
-  name text not null check (length(trim(name)) between 1 and 40),
+  user_id uuid references auth.users (id) on delete set null,
+  name text not null check (length(trim(name)) between 1 and 60),
   role text not null default 'player' check (role in ('admin', 'captain', 'player', 'scorer')),
   active boolean not null default true,
   created_at timestamptz not null default now()
 );
 
 create index if not exists players_group_idx on public.players (group_id);
-create unique index if not exists players_group_user_idx
-  on public.players (group_id, user_id) where user_id is not null;
+create index if not exists players_user_idx on public.players (user_id);
 
--- ------------------------------------------------------------- invitations ---
+-- One membership per group …
+create unique index if not exists players_group_user_idx
+  on public.players (group_id, user_id)
+  where user_id is not null;
+-- … and one group per user, so a user can never straddle two groups (which
+-- would make current_group_id() ambiguous and leak cross-group reads).
+create unique index if not exists players_one_group_per_user_idx
+  on public.players (user_id)
+  where user_id is not null;
+
+-- ---------------------------------------------------------------------------
+-- Invitations
+-- ---------------------------------------------------------------------------
 create table if not exists public.invitations (
   id uuid primary key default gen_random_uuid(),
   group_id uuid not null references public.groups (id) on delete cascade,
-  code text not null unique,
+  code text not null unique check (length(code) between 4 and 16),
   role text not null default 'player' check (role in ('captain', 'player', 'scorer')),
-  created_by uuid not null references public.profiles (id),
+  created_by uuid not null references auth.users (id) on delete cascade,
   created_at timestamptz not null default now(),
-  expires_at timestamptz not null default now() + interval '7 days',
-  used_by uuid references public.profiles (id) on delete set null,
+  expires_at timestamptz not null default (now() + interval '7 days'),
+  used_by uuid references auth.users (id) on delete set null,
   used_at timestamptz
 );
 
--- ------------------------------------------------------------------- weeks ---
+create index if not exists invitations_group_idx on public.invitations (group_id);
+
+-- ---------------------------------------------------------------------------
+-- Weeks
+-- ---------------------------------------------------------------------------
 create table if not exists public.weeks (
   id uuid primary key default gen_random_uuid(),
   group_id uuid not null references public.groups (id) on delete cascade,
@@ -106,7 +129,11 @@ create table if not exists public.weeks (
   unique (group_id, week_start)
 );
 
--- ------------------------------------------------------------ availability ---
+create index if not exists weeks_group_idx on public.weeks (group_id);
+
+-- ---------------------------------------------------------------------------
+-- Availability
+-- ---------------------------------------------------------------------------
 create table if not exists public.availability (
   id uuid primary key default gen_random_uuid(),
   week_id uuid not null references public.weeks (id) on delete cascade,
@@ -119,8 +146,11 @@ create table if not exists public.availability (
 );
 
 create index if not exists availability_week_idx on public.availability (week_id);
+create index if not exists availability_player_idx on public.availability (player_id);
 
--- ------------------------------------------------------------------- teams ---
+-- ---------------------------------------------------------------------------
+-- Teams
+-- ---------------------------------------------------------------------------
 create table if not exists public.teams (
   id uuid primary key default gen_random_uuid(),
   week_id uuid not null references public.weeks (id) on delete cascade,
@@ -129,6 +159,8 @@ create table if not exists public.teams (
   created_at timestamptz not null default now(),
   unique (week_id, captain_player_id)
 );
+
+create index if not exists teams_week_idx on public.teams (week_id);
 
 create table if not exists public.team_members (
   id uuid primary key default gen_random_uuid(),
@@ -140,206 +172,390 @@ create table if not exists public.team_members (
 );
 
 create index if not exists team_members_player_idx on public.team_members (player_id);
+create index if not exists team_members_team_idx on public.team_members (team_id);
 
--- ----------------------------------------------------------------- matches ---
+-- ---------------------------------------------------------------------------
+-- Matches
+-- ---------------------------------------------------------------------------
 create table if not exists public.matches (
   id uuid primary key default gen_random_uuid(),
   group_id uuid not null references public.groups (id) on delete cascade,
   week_id uuid not null references public.weeks (id) on delete cascade,
-  team_a_id uuid not null references public.teams (id) on delete cascade,
-  team_b_id uuid not null references public.teams (id) on delete cascade,
+  team_a_id uuid not null references public.teams (id),
+  team_b_id uuid not null references public.teams (id),
   status text not null default 'scheduled' check (status in ('scheduled', 'completed')),
   result jsonb,
   scorer_player_id uuid references public.players (id) on delete set null,
   played_on date,
   created_at timestamptz not null default now(),
-  unique (week_id)
+  -- One match per week: repeated confirmation can never duplicate a match.
+  unique (week_id),
+  check (team_a_id <> team_b_id)
 );
 
--- =========================================================== helper functions
--- All helpers are SECURITY DEFINER so policy checks can read the tables that
--- carry the policy without triggering recursive RLS evaluation. They only ever
--- expose data the caller could already see, and search_path is pinned.
+create index if not exists matches_group_idx on public.matches (group_id);
+create index if not exists matches_week_idx on public.matches (week_id);
+
+-- ---------------------------------------------------------------------------
+-- Caller helpers (SECURITY DEFINER so they can read the caller's own rows
+-- without recursion through the RLS policies that use them)
+-- ---------------------------------------------------------------------------
 create or replace function public.current_player_id()
 returns uuid
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
-  select id from public.players where user_id = auth.uid() order by created_at limit 1;
+  select p.id
+    from public.players p
+   where p.user_id = auth.uid()
+   order by p.created_at
+   limit 1;
 $$;
 
 create or replace function public.current_group_id()
 returns uuid
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
-  select group_id from public.players where user_id = auth.uid() order by created_at limit 1;
+  select p.group_id
+    from public.players p
+   where p.user_id = auth.uid()
+   order by p.created_at
+   limit 1;
 $$;
 
-create or replace function public.is_group_member(p_group uuid)
+create or replace function public.is_group_member(p_group_id uuid)
 returns boolean
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
   select exists (
-    select 1 from public.players where group_id = p_group and user_id = auth.uid()
+    select 1 from public.players p
+     where p.group_id = p_group_id and p.user_id = auth.uid()
   );
 $$;
 
-create or replace function public.is_group_admin(p_group uuid)
+create or replace function public.is_group_admin(p_group_id uuid)
 returns boolean
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
   select exists (
-    select 1 from public.players
-    where group_id = p_group and user_id = auth.uid() and role = 'admin'
+    select 1 from public.players p
+     where p.group_id = p_group_id
+       and p.user_id = auth.uid()
+       and p.role = 'admin'
+       and p.active
   );
 $$;
 
-create or replace function public.week_group_id(p_week uuid)
+create or replace function public.week_group_id(p_week_id uuid)
 returns uuid
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
-  select group_id from public.weeks where id = p_week;
+  select w.group_id from public.weeks w where w.id = p_week_id;
 $$;
 
-create or replace function public.player_group_id(p_player uuid)
+create or replace function public.player_group_id(p_player_id uuid)
 returns uuid
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
-  select group_id from public.players where id = p_player;
+  select p.group_id from public.players p where p.id = p_player_id;
 $$;
 
-create or replace function public.team_week_id(p_team uuid)
+create or replace function public.team_week_id(p_team_id uuid)
 returns uuid
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
-  select week_id from public.teams where id = p_team;
+  select t.week_id from public.teams t where t.id = p_team_id;
 $$;
 
-create or replace function public.team_group_id(p_team uuid)
+create or replace function public.team_group_id(p_team_id uuid)
 returns uuid
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
   select w.group_id
-  from public.teams t
-  join public.weeks w on w.id = t.week_id
-  where t.id = p_team;
-$$;
-
-create or replace function public.is_week_captain(p_week uuid)
-returns boolean
-language sql stable security definer set search_path = public, pg_temp
-as $$
-  select exists (
-    select 1
     from public.teams t
-    join public.players p on p.id = t.captain_player_id
-    where t.week_id = p_week and p.user_id = auth.uid()
+    join public.weeks w on w.id = t.week_id
+   where t.id = p_team_id;
+$$;
+
+create or replace function public.is_week_captain(p_week_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1 from public.teams t
+     where t.week_id = p_week_id and t.captain_player_id = public.current_player_id()
   );
 $$;
 
-create or replace function public.is_team_captain(p_team uuid)
+create or replace function public.is_team_captain(p_team_id uuid)
 returns boolean
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1 from public.teams t
+     where t.id = p_team_id and t.captain_player_id = public.current_player_id()
+  );
+$$;
+
+create or replace function public.is_week_scorer(p_week_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
   select exists (
     select 1
-    from public.teams t
-    join public.players p on p.id = t.captain_player_id
-    where t.id = p_team and p.user_id = auth.uid()
+      from public.matches m
+      join public.players p on p.id = m.scorer_player_id
+     where m.week_id = p_week_id
+       and p.user_id = auth.uid()
+       and p.active
   );
 $$;
 
-create or replace function public.is_week_scorer(p_week uuid)
+create or replace function public.week_is_editable(p_week_id uuid)
 returns boolean
-language sql stable security definer set search_path = public, pg_temp
-as $$
-  select exists (
-    select 1
-    from public.matches m
-    join public.players p on p.id = m.scorer_player_id
-    where m.week_id = p_week and p.user_id = auth.uid()
-  );
-$$;
-
--- Only 'poll_open' and 'captains_set' weeks accept availability/team edits.
-create or replace function public.week_is_editable(p_week uuid)
-returns boolean
-language sql stable security definer set search_path = public, pg_temp
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
   select coalesce(
-    (select status in ('poll_open', 'captains_set') from public.weeks where id = p_week),
+    (select w.status in ('poll_open', 'captains_set')
+       from public.weeks w
+      where w.id = p_week_id),
     false
   );
 $$;
 
--- Active players marked IN for a week. Used by the captain-assignment gate.
-create or replace function public.count_available_players(p_week uuid)
-returns int
-language sql stable security definer set search_path = public, pg_temp
+-- Active members of the week's group who voted IN. A missing vote row is not
+-- counted (it is treated as OUT everywhere else).
+create or replace function public.count_available_players(p_week_id uuid)
+returns integer
+language sql
+stable
+security definer
+set search_path = public, pg_temp
 as $$
-  select count(*)
-  from public.availability a
-  join public.players p on p.id = a.player_id
-  where a.week_id = p_week
-    and a.status = 'in'
-    and p.active;
+  select count(*)::integer
+    from public.availability a
+    join public.players p on p.id = a.player_id
+    join public.weeks w on w.id = a.week_id
+   where a.week_id = p_week_id
+     and a.status = 'in'
+     and p.active
+     and p.group_id = w.group_id;
 $$;
 
--- =================================================================== triggers
--- Players may edit their own name, but only admins change roles or membership.
-create or replace function public.guard_player_update()
+-- ---------------------------------------------------------------------------
+-- Guard triggers
+-- ---------------------------------------------------------------------------
+-- Profiles: a user may only write their own profile row.
+create or replace function public.guard_profile_write()
 returns trigger
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 begin
-  if public.is_group_admin(old.group_id) then
-    return new;
+  if tg_op = 'DELETE' then
+    raise exception 'Profiles are removed with the account.';
   end if;
-  if new.role is distinct from old.role
-     or new.active is distinct from old.active
-     or new.group_id is distinct from old.group_id
-     or new.user_id is distinct from old.user_id then
-    raise exception 'Only an admin can change roles or membership.';
+
+  if old.id <> auth.uid() then
+    raise exception 'You can only edit your own profile.';
   end if;
+
+  if new.id <> old.id then
+    raise exception 'A profile cannot be moved to another account.';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists profiles_guard_write on public.profiles;
+create trigger profiles_guard_write
+before update or delete on public.profiles
+for each row execute function public.guard_profile_write();
+
+-- Players: role, membership and active flag are admin-only; group and account
+-- links are immutable; the last admin cannot be demoted or deactivated; a
+-- selected player cannot be deactivated while the week is still editable.
+create or replace function public.guard_player_update()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_admin boolean := public.is_group_admin(old.group_id);
+begin
+  if new.group_id <> old.group_id then
+    raise exception 'A player cannot be moved to another group.';
+  end if;
+
+  if new.user_id is distinct from old.user_id then
+    raise exception 'A player cannot be relinked to another account.';
+  end if;
+
+  if new.id <> old.id then
+    raise exception 'A player id cannot change.';
+  end if;
+
+  if new.role is distinct from old.role or new.active is distinct from old.active then
+    if not v_admin then
+      raise exception 'Only the group admin can change roles or deactivate players.';
+    end if;
+  end if;
+
+  if old.role = 'admin' and (new.role <> 'admin' or not new.active) then
+    if not exists (
+      select 1 from public.players p
+       where p.group_id = old.group_id
+         and p.id <> old.id
+         and p.role = 'admin'
+         and p.active
+    ) then
+      raise exception 'A group needs at least one active admin.';
+    end if;
+  end if;
+
+  if old.active and not new.active and v_admin then
+    if exists (
+      select 1
+        from public.team_members tm
+        join public.teams t on t.id = tm.team_id
+        join public.weeks w on w.id = t.week_id
+       where tm.player_id = old.id
+         and w.status in ('poll_open', 'captains_set')
+    ) then
+      raise exception 'This player is in a selected team. Remove them from the team before deactivating.';
+    end if;
+  end if;
+
   return new;
 end;
 $$;
 
 drop trigger if exists players_guard_update on public.players;
 create trigger players_guard_update
-  before update on public.players
-  for each row execute function public.guard_player_update();
+before update on public.players
+for each row execute function public.guard_player_update();
 
--- A team must belong to the week's group and cannot be moved between weeks.
-create or replace function public.guard_team_row()
+-- Deleting a player would cascade into teams, team members and match history.
+-- Once a player is part of a confirmed week or a recorded match, deactivation
+-- is the only supported route.
+create or replace function public.guard_player_delete()
 returns trigger
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
-declare
-  v_week_group uuid;
-  v_captain_group uuid;
 begin
-  select group_id into v_week_group from public.weeks where id = new.week_id;
-  if v_week_group is null then
-    raise exception 'Week not found.';
+  if exists (
+    select 1 from public.teams t
+     join public.matches m on m.team_a_id = t.id or m.team_b_id = t.id
+     where t.captain_player_id = old.id
+  ) then
+    raise exception 'This player is a captain in a recorded match. Deactivate the player instead of deleting.';
   end if;
 
-  select group_id into v_captain_group from public.players where id = new.captain_player_id;
-  if v_captain_group is null or v_captain_group <> v_week_group then
+  if exists (
+    select 1
+      from public.team_members tm
+      join public.teams t on t.id = tm.team_id
+      join public.weeks w on w.id = t.week_id
+     where tm.player_id = old.id
+       and w.status in ('frozen', 'completed')
+  ) then
+    raise exception 'This player is selected in a confirmed week. Deactivate the player instead of deleting.';
+  end if;
+
+  if old.role = 'admin' and not exists (
+    select 1 from public.players p
+     where p.group_id = old.group_id
+       and p.id <> old.id
+       and p.role = 'admin'
+       and p.active
+  ) then
+    raise exception 'A group needs at least one active admin.';
+  end if;
+
+  return old;
+end;
+$$;
+
+drop trigger if exists players_guard_delete on public.players;
+create trigger players_guard_delete
+before delete on public.players
+for each row execute function public.guard_player_delete();
+
+-- Teams: the week must be editable, the caller must be the group admin or the
+-- team's captain, and the captain must belong to the week's group.
+create or replace function public.guard_team_row()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group uuid;
+  v_status text;
+  v_captain_group uuid;
+begin
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = new.week_id;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
+    raise exception 'Teams are confirmed and locked for this week.';
+  end if;
+
+  select p.group_id into v_captain_group
+    from public.players p
+   where p.id = new.captain_player_id;
+
+  if v_captain_group is null or v_captain_group <> v_group then
     raise exception 'The captain must be a player in this group.';
   end if;
 
-  if tg_op = 'UPDATE' then
-    if new.week_id is distinct from old.week_id
-       or new.captain_player_id is distinct from old.captain_player_id then
-      raise exception 'A team cannot be moved to another week or captain.';
-    end if;
-    if not public.week_is_editable(old.week_id) then
-      raise exception 'Teams are confirmed and locked for this week.';
-    end if;
-  else
-    if not public.week_is_editable(new.week_id) then
-      raise exception 'Teams are confirmed and locked for this week.';
-    end if;
+  if not (public.is_group_admin(v_group) or public.is_team_captain(new.id)) then
+    raise exception 'Only the admin or the team captain can change this team.';
   end if;
 
   return new;
@@ -348,44 +564,59 @@ $$;
 
 drop trigger if exists teams_guard_row on public.teams;
 create trigger teams_guard_row
-  before insert or update on public.teams
-  for each row execute function public.guard_team_row();
+before insert or update on public.teams
+for each row execute function public.guard_team_row();
 
--- Team membership: frozen weeks are immutable for everyone, the player must be
--- IN and in the week's group, and a record can never move team or player.
+-- Team members: only IN players of the week's group, one team per player per
+-- week, and no edits after the freeze. Takes the week lock so a concurrent
+-- availability change cannot invalidate a selection mid-write.
 create or replace function public.guard_team_member_write()
 returns trigger
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
   v_team uuid;
-  v_player uuid;
   v_week uuid;
   v_group uuid;
   v_status text;
+  v_player_group uuid;
   v_vote text;
-  v_self uuid;
+  v_other uuid;
 begin
   if tg_op = 'DELETE' then
     v_team := old.team_id;
-    v_player := old.player_id;
   else
     v_team := new.team_id;
-    v_player := new.player_id;
   end if;
 
-  select w.id, w.group_id, w.status
-    into v_week, v_group, v_status
-  from public.teams t
-  join public.weeks w on w.id = t.week_id
-  where t.id = v_team;
+  select t.week_id into v_week from public.teams t where t.id = v_team;
 
   if v_week is null then
+    if tg_op = 'DELETE' then
+      -- The parent team (or its week) is being removed in this transaction.
+      return old;
+    end if;
     raise exception 'Team not found.';
   end if;
 
-  if v_status in ('frozen', 'completed') then
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = v_week;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
     raise exception 'Teams are confirmed and locked for this week.';
+  end if;
+
+  if not public.is_group_admin(v_group) and not public.is_team_captain(v_team) then
+    raise exception 'Only the admin or the team captain can change this team.';
   end if;
 
   if tg_op = 'DELETE' then
@@ -393,82 +624,129 @@ begin
   end if;
 
   if tg_op = 'UPDATE' then
-    if new.team_id is distinct from old.team_id
-       or new.player_id is distinct from old.player_id then
-      raise exception 'Remove the player and select again instead of moving the record.';
+    if new.team_id <> old.team_id then
+      raise exception 'A player cannot be moved to another team.';
+    end if;
+    if new.player_id <> old.player_id then
+      raise exception 'A team member cannot be swapped for another player.';
     end if;
   end if;
 
-  if not exists (
-    select 1 from public.players p where p.id = v_player and p.group_id = v_group
-  ) then
-    raise exception 'Only players from this group can be selected.';
+  select p.group_id, p.active into v_player_group, v_vote
+    from public.players p
+   where p.id = new.player_id;
+
+  if v_player_group is null or v_player_group <> v_group then
+    raise exception 'The player must belong to this group.';
   end if;
 
-  select status into v_vote
-  from public.availability
-  where week_id = v_week and player_id = v_player;
+  if not v_vote then
+    raise exception 'Inactive players cannot be selected.';
+  end if;
 
-  if v_vote is distinct from 'in' then
+  select a.status into v_vote
+    from public.availability a
+   where a.week_id = v_week and a.player_id = new.player_id;
+
+  if coalesce(v_vote, 'out') <> 'in' then
     raise exception 'Only players marked IN can be selected.';
   end if;
 
-  if tg_op = 'UPDATE' then
-    v_self := old.id;
-  else
-    v_self := null;
-  end if;
-
-  if exists (
-    select 1
+  select tm.team_id into v_other
     from public.team_members tm
     join public.teams t on t.id = tm.team_id
-    where t.week_id = v_week
-      and tm.player_id = v_player
-      and tm.team_id <> v_team
-      and tm.id is distinct from v_self
-  ) then
-    raise exception 'That player is already in the other team.';
+   where t.week_id = v_week
+     and tm.player_id = new.player_id
+     and tm.team_id <> new.team_id
+   limit 1;
+
+  if v_other is not null then
+    raise exception 'This player is already in the other team.';
   end if;
 
   return new;
 end;
 $$;
 
-drop trigger if exists team_members_validate on public.team_members;
 drop trigger if exists team_members_guard_write on public.team_members;
 create trigger team_members_guard_write
-  before insert or update or delete on public.team_members
-  for each row execute function public.guard_team_member_write();
+before insert or update or delete on public.team_members
+for each row execute function public.guard_team_member_write();
 
--- Availability rows are pinned to their week and player and follow the poll.
+-- Availability: same-group player, editable week, unique per player/week, and
+-- the row cannot be moved to another week or player. A selected player who
+-- switches away from IN is flagged for admin review.
 create or replace function public.guard_availability_write()
 returns trigger
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
   v_group uuid;
+  v_status text;
   v_player_group uuid;
+  v_active boolean;
+  v_selected boolean;
 begin
-  select group_id into v_group from public.weeks where id = new.week_id;
-  if v_group is null then
-    raise exception 'Week not found.';
-  end if;
-
-  select group_id into v_player_group from public.players where id = new.player_id;
-  if v_player_group is null or v_player_group <> v_group then
-    raise exception 'Players can only vote in their own group''s week.';
-  end if;
-
   if tg_op = 'UPDATE' then
-    if new.week_id is distinct from old.week_id
-       or new.player_id is distinct from old.player_id then
-      raise exception 'A vote cannot be moved to another week or player.';
+    if new.week_id <> old.week_id then
+      raise exception 'Availability cannot be moved to another week.';
+    end if;
+    if new.player_id <> old.player_id then
+      raise exception 'Availability cannot be reassigned to another player.';
+    end if;
+    if new.id <> old.id then
+      raise exception 'Availability id cannot change.';
     end if;
   end if;
 
-  if not public.week_is_editable(new.week_id) then
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || new.week_id::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = new.week_id;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
+    -- After the freeze the vote is immutable. The only permitted write is the
+    -- admin or the week's scorer clearing a review flag once the match is done.
+    if tg_op = 'UPDATE'
+       and old.flagged
+       and not new.flagged
+       and new.status = old.status
+       and new.note is not distinct from old.note
+       and (public.is_group_admin(v_group) or public.is_week_scorer(new.week_id)) then
+      new.updated_at := old.updated_at;
+      return new;
+    end if;
     raise exception 'Availability is frozen for this week.';
+  end if;
+
+  select p.group_id, p.active into v_player_group, v_active
+    from public.players p
+   where p.id = new.player_id;
+
+  if v_player_group is null or v_player_group <> v_group then
+    raise exception 'The player must belong to this group.';
+  end if;
+
+  if not v_active then
+    raise exception 'Only active players can vote.';
+  end if;
+
+  select exists (
+    select 1
+      from public.team_members tm
+      join public.teams t on t.id = tm.team_id
+     where t.week_id = new.week_id and tm.player_id = new.player_id
+  ) into v_selected;
+
+  if new.status <> 'in' and v_selected then
+    new.flagged := true;
   end if;
 
   new.updated_at := now();
@@ -477,95 +755,168 @@ end;
 $$;
 
 drop trigger if exists availability_guard_write on public.availability;
-drop trigger if exists availability_validate on public.availability;
 create trigger availability_guard_write
-  before insert or update on public.availability
-  for each row execute function public.guard_availability_write();
+before insert or update on public.availability
+for each row execute function public.guard_availability_write();
 
--- A week never changes group or start date; only an admin drives the lifecycle,
--- and a scorer may only mark the week completed.
+-- Weeks: new weeks always start as an open poll; status only moves forward;
+-- the scorer may only complete the week, never touch the setup.
 create or replace function public.guard_week_update()
 returns trigger
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
+declare
+  v_admin boolean;
 begin
-  if new.group_id is distinct from old.group_id then
+  if tg_op = 'INSERT' then
+    if new.status <> 'poll_open' then
+      raise exception 'A new week must start with an open poll.';
+    end if;
+    if not public.is_group_admin(new.group_id) then
+      raise exception 'Only the group admin can open a poll.';
+    end if;
+    return new;
+  end if;
+
+  if tg_op = 'DELETE' then
+    if old.status in ('frozen', 'completed') then
+      raise exception 'A confirmed week cannot be deleted.';
+    end if;
+    if exists (select 1 from public.matches m where m.week_id = old.id) then
+      raise exception 'This week has a match and cannot be deleted.';
+    end if;
+    return old;
+  end if;
+
+  if new.group_id <> old.group_id then
     raise exception 'A week cannot be moved to another group.';
   end if;
-  if new.week_start is distinct from old.week_start then
-    raise exception 'A week cannot be moved to another start date.';
+
+  if new.week_start <> old.week_start then
+    raise exception 'A week cannot be moved to another date.';
   end if;
 
-  if public.is_group_admin(old.group_id) then
-    return new;
+  if new.id <> old.id then
+    raise exception 'A week id cannot change.';
   end if;
 
-  if public.is_week_scorer(old.id) then
-    if new.status not in ('completed', old.status) then
-      raise exception 'The scorer can only complete the match week.';
-    end if;
-    if new.poll_opened_at is distinct from old.poll_opened_at
-       or new.captains_set_at is distinct from old.captains_set_at
-       or new.frozen_at is distinct from old.frozen_at then
-      raise exception 'The scorer cannot change the poll lifecycle.';
+  v_admin := public.is_group_admin(old.group_id);
+
+  if v_admin then
+    if old.status = 'completed' then
+      raise exception 'A completed week cannot be reopened.';
     end if;
     return new;
   end if;
 
-  raise exception 'You cannot change this week.';
+  if not public.is_week_scorer(old.id) then
+    raise exception 'Only the group admin can change this week.';
+  end if;
+
+  if new.status not in (old.status, 'completed') then
+    raise exception 'The scorer can only complete the week.';
+  end if;
+
+  if new.poll_opened_at <> old.poll_opened_at
+     or new.captains_set_at is distinct from old.captains_set_at
+     or new.frozen_at is distinct from old.frozen_at then
+    raise exception 'The scorer cannot change the week setup.';
+  end if;
+
+  return new;
 end;
 $$;
 
 drop trigger if exists weeks_guard_update on public.weeks;
 create trigger weeks_guard_update
-  before update on public.weeks
-  for each row execute function public.guard_week_update();
+before insert or update or delete on public.weeks
+for each row execute function public.guard_week_update();
 
--- Matches must describe two teams of the same week and group, and the assigned
--- scorer may only write the result fields.
+-- Matches: two different teams from the same week and group; the scorer is a
+-- member of that group; only the admin may change the setup; a completed match
+-- is immutable for the scorer.
 create or replace function public.guard_match_write()
 returns trigger
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
-  v_week_group uuid;
-  v_team_a_week uuid;
-  v_team_b_week uuid;
+  v_group uuid;
+  v_status text;
+  v_team_a uuid;
+  v_team_b uuid;
+  v_scorer_group uuid;
 begin
-  select group_id into v_week_group from public.weeks where id = new.week_id;
-  if v_week_group is null then
-    raise exception 'Week not found.';
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = new.week_id;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
   end if;
-  if new.group_id <> v_week_group then
-    raise exception 'The match must belong to the week''s group.';
+
+  if new.group_id <> v_group then
+    raise exception 'The match must belong to the group of its week.';
   end if;
+
   if new.team_a_id = new.team_b_id then
     raise exception 'A match needs two different teams.';
   end if;
 
-  select week_id into v_team_a_week from public.teams where id = new.team_a_id;
-  select week_id into v_team_b_week from public.teams where id = new.team_b_id;
-  if v_team_a_week is distinct from new.week_id or v_team_b_week is distinct from new.week_id then
-    raise exception 'Both teams must belong to this week.';
+  select t.week_id into v_team_a from public.teams t where t.id = new.team_a_id;
+  select t.week_id into v_team_b from public.teams t where t.id = new.team_b_id;
+
+  if v_team_a is null or v_team_a <> new.week_id then
+    raise exception 'Both teams must belong to this match week.';
   end if;
 
-  if new.scorer_player_id is not null and not exists (
-    select 1 from public.players p
-    where p.id = new.scorer_player_id and p.group_id = new.group_id
-  ) then
-    raise exception 'The scorer must be a player in this group.';
+  if v_team_b is null or v_team_b <> new.week_id then
+    raise exception 'Both teams must belong to this match week.';
   end if;
 
-  if tg_op = 'UPDATE' then
-    if public.is_group_admin(old.group_id) then
-      return new;
+  if new.scorer_player_id is not null then
+    select p.group_id into v_scorer_group
+      from public.players p
+     where p.id = new.scorer_player_id;
+
+    if v_scorer_group is null or v_scorer_group <> v_group then
+      raise exception 'The scorer must be a player in this group.';
     end if;
-    if new.group_id is distinct from old.group_id
-       or new.team_a_id is distinct from old.team_a_id
-       or new.team_b_id is distinct from old.team_b_id
-       or new.week_id is distinct from old.week_id
+  end if;
+
+  if tg_op = 'INSERT' then
+    if not public.is_group_admin(v_group) then
+      raise exception 'Only the group admin can create the match.';
+    end if;
+    return new;
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    if not public.is_week_scorer(old.week_id) then
+      raise exception 'Only the assigned scorer or the admin can change this match.';
+    end if;
+
+    if new.group_id <> old.group_id
+       or new.week_id <> old.week_id
+       or new.team_a_id <> old.team_a_id
+       or new.team_b_id <> old.team_b_id
        or new.scorer_player_id is distinct from old.scorer_player_id then
-      raise exception 'Only an admin can change the match setup.';
+      raise exception 'The scorer cannot change the match setup.';
+    end if;
+
+    if old.status = 'completed' or v_status = 'completed' then
+      raise exception 'A completed match can no longer be changed.';
+    end if;
+
+    if v_status <> 'frozen' then
+      raise exception 'The result can be saved once the teams are confirmed.';
+    end if;
+
+    if new.status <> 'completed' then
+      raise exception 'The scorer can only complete the match.';
     end if;
   end if;
 
@@ -573,14 +924,63 @@ begin
 end;
 $$;
 
-drop trigger if exists matches_guard_update on public.matches;
-drop trigger if exists matches_guard_insert on public.matches;
 drop trigger if exists matches_guard_write on public.matches;
 create trigger matches_guard_write
-  before insert or update on public.matches
-  for each row execute function public.guard_match_write();
+before insert or update on public.matches
+for each row execute function public.guard_match_write();
 
--- ======================================================================== RLS
+-- Groups and invitations keep their history intact.
+create or replace function public.guard_group_delete()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if exists (select 1 from public.matches m where m.group_id = old.id) then
+    raise exception 'This group has match history and cannot be deleted.';
+  end if;
+  return old;
+end;
+$$;
+
+drop trigger if exists groups_guard_delete on public.groups;
+create trigger groups_guard_delete
+before delete on public.groups
+for each row execute function public.guard_group_delete();
+
+create or replace function public.guard_invitation_write()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if tg_op = 'INSERT' then
+    if new.role not in ('captain', 'player', 'scorer') then
+      raise exception 'Invitations cannot grant admin access.';
+    end if;
+    if not public.is_group_admin(new.group_id) then
+      raise exception 'Only the group admin can create invitations.';
+    end if;
+    if new.created_by <> auth.uid() then
+      raise exception 'An invitation must be created by the caller.';
+    end if;
+    return new;
+  end if;
+
+  raise exception 'Invitations cannot be edited. Revoke and create a new one.';
+end;
+$$;
+
+drop trigger if exists invitations_guard_write on public.invitations;
+create trigger invitations_guard_write
+before insert or update on public.invitations
+for each row execute function public.guard_invitation_write();
+
+-- ---------------------------------------------------------------------------
+-- Row Level Security
+-- ---------------------------------------------------------------------------
 alter table public.profiles enable row level security;
 alter table public.groups enable row level security;
 alter table public.players enable row level security;
@@ -591,144 +991,152 @@ alter table public.teams enable row level security;
 alter table public.team_members enable row level security;
 alter table public.matches enable row level security;
 
--- profiles
 drop policy if exists profiles_select on public.profiles;
-create policy profiles_select on public.profiles for select to authenticated
+create policy profiles_select on public.profiles
+  for select to authenticated
   using (
     id = auth.uid()
     or exists (
       select 1
-      from public.players me
-      join public.players them on them.group_id = me.group_id
-      where me.user_id = auth.uid() and them.user_id = profiles.id
+        from public.players me
+        join public.players them on them.group_id = me.group_id
+       where me.user_id = auth.uid() and them.user_id = profiles.id
     )
   );
 
 drop policy if exists profiles_upsert_self on public.profiles;
-create policy profiles_upsert_self on public.profiles for insert to authenticated
+create policy profiles_upsert_self on public.profiles
+  for insert to authenticated
   with check (id = auth.uid());
 
 drop policy if exists profiles_update_self on public.profiles;
-create policy profiles_update_self on public.profiles for update to authenticated
-  using (id = auth.uid()) with check (id = auth.uid());
+create policy profiles_update_self on public.profiles
+  for update to authenticated
+  using (id = auth.uid())
+  with check (id = auth.uid());
 
--- groups
 drop policy if exists groups_select on public.groups;
-create policy groups_select on public.groups for select to authenticated
+create policy groups_select on public.groups
+  for select to authenticated
   using (public.is_group_member(id));
 
 drop policy if exists groups_insert on public.groups;
-create policy groups_insert on public.groups for insert to authenticated
+create policy groups_insert on public.groups
+  for insert to authenticated
   with check (created_by = auth.uid() and public.current_group_id() is null);
 
 drop policy if exists groups_update on public.groups;
-create policy groups_update on public.groups for update to authenticated
-  using (public.is_group_admin(id)) with check (public.is_group_admin(id));
+create policy groups_update on public.groups
+  for update to authenticated
+  using (public.is_group_admin(id))
+  with check (public.is_group_admin(id));
 
 drop policy if exists groups_delete on public.groups;
-create policy groups_delete on public.groups for delete to authenticated
+create policy groups_delete on public.groups
+  for delete to authenticated
   using (public.is_group_admin(id));
 
--- players
 drop policy if exists players_select on public.players;
-create policy players_select on public.players for select to authenticated
+create policy players_select on public.players
+  for select to authenticated
   using (public.is_group_member(group_id));
 
 drop policy if exists players_insert on public.players;
-create policy players_insert on public.players for insert to authenticated
-  with check (public.is_group_admin(group_id));
+create policy players_insert on public.players
+  for insert to authenticated
+  with check (public.is_group_admin(group_id) and user_id is null);
 
 drop policy if exists players_update on public.players;
-create policy players_update on public.players for update to authenticated
+create policy players_update on public.players
+  for update to authenticated
   using (public.is_group_admin(group_id) or user_id = auth.uid())
   with check (public.is_group_admin(group_id) or user_id = auth.uid());
 
 drop policy if exists players_delete on public.players;
-create policy players_delete on public.players for delete to authenticated
-  using (public.is_group_admin(group_id));
+create policy players_delete on public.players
+  for delete to authenticated
+  using (public.is_group_admin(group_id) and user_id is distinct from auth.uid());
 
--- invitations (codes are never exposed to non-admins)
 drop policy if exists invitations_select on public.invitations;
-create policy invitations_select on public.invitations for select to authenticated
+create policy invitations_select on public.invitations
+  for select to authenticated
   using (public.is_group_admin(group_id));
 
 drop policy if exists invitations_insert on public.invitations;
-create policy invitations_insert on public.invitations for insert to authenticated
-  with check (public.is_group_admin(group_id));
+create policy invitations_insert on public.invitations
+  for insert to authenticated
+  with check (public.is_group_admin(group_id) and role <> 'admin' and created_by = auth.uid());
 
 drop policy if exists invitations_delete on public.invitations;
-create policy invitations_delete on public.invitations for delete to authenticated
+create policy invitations_delete on public.invitations
+  for delete to authenticated
   using (public.is_group_admin(group_id));
 
--- weeks
 drop policy if exists weeks_select on public.weeks;
-create policy weeks_select on public.weeks for select to authenticated
+create policy weeks_select on public.weeks
+  for select to authenticated
   using (public.is_group_member(group_id));
 
 drop policy if exists weeks_insert on public.weeks;
-create policy weeks_insert on public.weeks for insert to authenticated
-  with check (public.is_group_admin(group_id));
+create policy weeks_insert on public.weeks
+  for insert to authenticated
+  with check (public.is_group_admin(group_id) and status = 'poll_open');
 
 drop policy if exists weeks_update on public.weeks;
-create policy weeks_update on public.weeks for update to authenticated
+create policy weeks_update on public.weeks
+  for update to authenticated
   using (public.is_group_admin(group_id) or public.is_week_scorer(id))
   with check (public.is_group_admin(group_id) or public.is_week_scorer(id));
 
 drop policy if exists weeks_delete on public.weeks;
-create policy weeks_delete on public.weeks for delete to authenticated
+create policy weeks_delete on public.weeks
+  for delete to authenticated
   using (public.is_group_admin(group_id));
 
--- availability: insert and update both require an open week, group membership,
--- and either an admin of that group or the player themselves.
 drop policy if exists availability_select on public.availability;
-create policy availability_select on public.availability for select to authenticated
+create policy availability_select on public.availability
+  for select to authenticated
   using (public.is_group_member(public.week_group_id(week_id)));
 
 drop policy if exists availability_write on public.availability;
-drop policy if exists availability_insert on public.availability;
-create policy availability_write on public.availability for insert to authenticated
+create policy availability_write on public.availability
+  for insert to authenticated
   with check (
-    public.week_is_editable(week_id)
-    and public.is_group_member(public.week_group_id(week_id))
-    and (
-      public.is_group_admin(public.week_group_id(week_id))
-      or player_id = public.current_player_id()
-    )
+    public.is_group_member(public.week_group_id(week_id))
+    and public.week_is_editable(week_id)
+    and (player_id = public.current_player_id() or public.is_group_admin(public.week_group_id(week_id)))
   );
 
 drop policy if exists availability_update on public.availability;
-create policy availability_update on public.availability for update to authenticated
+create policy availability_update on public.availability
+  for update to authenticated
   using (
-    public.week_is_editable(week_id)
-    and public.is_group_member(public.week_group_id(week_id))
-    and (
-      public.is_group_admin(public.week_group_id(week_id))
-      or player_id = public.current_player_id()
-    )
+    public.is_group_member(public.week_group_id(week_id))
+    and public.week_is_editable(week_id)
+    and (player_id = public.current_player_id() or public.is_group_admin(public.week_group_id(week_id)))
   )
   with check (
-    public.week_is_editable(week_id)
-    and public.is_group_member(public.week_group_id(week_id))
-    and (
-      public.is_group_admin(public.week_group_id(week_id))
-      or player_id = public.current_player_id()
-    )
+    public.is_group_member(public.week_group_id(week_id))
+    and public.week_is_editable(week_id)
+    and (player_id = public.current_player_id() or public.is_group_admin(public.week_group_id(week_id)))
   );
 
--- teams
 drop policy if exists teams_select on public.teams;
-create policy teams_select on public.teams for select to authenticated
-  using (public.is_group_member(public.week_group_id(week_id)));
+create policy teams_select on public.teams
+  for select to authenticated
+  using (public.is_group_member(public.team_group_id(id)));
 
 drop policy if exists teams_insert on public.teams;
-create policy teams_insert on public.teams for insert to authenticated
+create policy teams_insert on public.teams
+  for insert to authenticated
   with check (
     public.week_is_editable(week_id)
     and public.is_group_admin(public.week_group_id(week_id))
   );
 
 drop policy if exists teams_update on public.teams;
-create policy teams_update on public.teams for update to authenticated
+create policy teams_update on public.teams
+  for update to authenticated
   using (
     public.week_is_editable(week_id)
     and (public.is_group_admin(public.week_group_id(week_id)) or public.is_team_captain(id))
@@ -739,20 +1147,21 @@ create policy teams_update on public.teams for update to authenticated
   );
 
 drop policy if exists teams_delete on public.teams;
-create policy teams_delete on public.teams for delete to authenticated
+create policy teams_delete on public.teams
+  for delete to authenticated
   using (
     public.week_is_editable(week_id)
-    and (public.is_group_admin(public.week_group_id(week_id)) or public.is_team_captain(id))
+    and public.is_group_admin(public.week_group_id(week_id))
   );
 
--- team_members: every verb requires an editable week; the guard trigger adds
--- the frozen/completed check, group check and single-team rule.
 drop policy if exists team_members_select on public.team_members;
-create policy team_members_select on public.team_members for select to authenticated
+create policy team_members_select on public.team_members
+  for select to authenticated
   using (public.is_group_member(public.team_group_id(team_id)));
 
 drop policy if exists team_members_insert on public.team_members;
-create policy team_members_insert on public.team_members for insert to authenticated
+create policy team_members_insert on public.team_members
+  for insert to authenticated
   with check (
     public.week_is_editable(public.team_week_id(team_id))
     and (
@@ -762,7 +1171,8 @@ create policy team_members_insert on public.team_members for insert to authentic
   );
 
 drop policy if exists team_members_update on public.team_members;
-create policy team_members_update on public.team_members for update to authenticated
+create policy team_members_update on public.team_members
+  for update to authenticated
   using (
     public.week_is_editable(public.team_week_id(team_id))
     and (
@@ -779,7 +1189,8 @@ create policy team_members_update on public.team_members for update to authentic
   );
 
 drop policy if exists team_members_delete on public.team_members;
-create policy team_members_delete on public.team_members for delete to authenticated
+create policy team_members_delete on public.team_members
+  for delete to authenticated
   using (
     public.week_is_editable(public.team_week_id(team_id))
     and (
@@ -788,49 +1199,60 @@ create policy team_members_delete on public.team_members for delete to authentic
     )
   );
 
--- matches
 drop policy if exists matches_select on public.matches;
-create policy matches_select on public.matches for select to authenticated
+create policy matches_select on public.matches
+  for select to authenticated
   using (public.is_group_member(group_id));
 
 drop policy if exists matches_insert on public.matches;
-create policy matches_insert on public.matches for insert to authenticated
+create policy matches_insert on public.matches
+  for insert to authenticated
   with check (public.is_group_admin(group_id));
 
 drop policy if exists matches_update on public.matches;
-create policy matches_update on public.matches for update to authenticated
+create policy matches_update on public.matches
+  for update to authenticated
   using (public.is_group_admin(group_id) or public.is_week_scorer(week_id))
   with check (public.is_group_admin(group_id) or public.is_week_scorer(week_id));
 
--- ============================================================ workflow RPCs
+-- ---------------------------------------------------------------------------
+-- Workflow RPCs
+-- ---------------------------------------------------------------------------
 create or replace function public.create_group(p_name text)
-returns public.groups
-language plpgsql security definer set search_path = public, pg_temp
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
-  v_group public.groups;
-  v_name text;
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_name text := trim(coalesce(p_name, ''));
+  v_display text;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in.';
+  if v_uid is null then
+    raise exception 'You must be signed in.';
   end if;
 
-  -- Serialise concurrent onboarding for the same user.
-  perform pg_advisory_xact_lock(hashtext('turfxi:user:' || auth.uid()::text));
+  if length(v_name) < 2 then
+    raise exception 'Give your group a name.';
+  end if;
 
-  if exists (select 1 from public.players where user_id = auth.uid()) then
+  if exists (select 1 from public.players p where p.user_id = v_uid) then
     raise exception 'You already belong to a group.';
   end if;
 
   insert into public.groups (name, created_by)
-  values (coalesce(nullif(trim(p_name), ''), 'My Turf Group'), auth.uid())
-  returning * into v_group;
+  values (v_name, v_uid)
+  returning id into v_group;
 
-  select coalesce(nullif(display_name, ''), 'Admin') into v_name
-  from public.profiles where id = auth.uid();
+  select coalesce(nullif(p.display_name, ''), 'Admin')
+    into v_display
+    from public.profiles p
+   where p.id = v_uid;
 
-  insert into public.players (group_id, user_id, name, role, active)
-  values (v_group.id, auth.uid(), coalesce(v_name, 'Admin'), 'admin', true);
+  insert into public.players (group_id, user_id, name, role)
+  values (v_group, v_uid, coalesce(v_display, 'Admin'), 'admin');
 
   return v_group;
 end;
@@ -838,95 +1260,159 @@ $$;
 
 create or replace function public.create_invitation(p_role text)
 returns public.invitations
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
-  v_group uuid := public.current_group_id();
-  v_inv public.invitations;
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_code text;
+  v_row public.invitations;
 begin
-  if v_group is null or not public.is_group_admin(v_group) then
-    raise exception 'Only an admin can create invitations.';
+  if v_uid is null then
+    raise exception 'You must be signed in.';
   end if;
+
   if p_role not in ('captain', 'player', 'scorer') then
     raise exception 'Invitations cannot grant admin access.';
   end if;
 
-  insert into public.invitations (group_id, code, role, created_by)
-  values (
-    v_group,
-    upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8)),
-    p_role,
-    auth.uid()
-  )
-  returning * into v_inv;
+  select p.group_id into v_group
+    from public.players p
+   where p.user_id = v_uid
+   order by p.created_at
+   limit 1;
 
-  return v_inv;
+  if v_group is null then
+    raise exception 'Join a group first.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can create invitations.';
+  end if;
+
+  loop
+    v_code := upper(substr(encode(gen_random_bytes(6), 'hex'), 1, 6));
+    exit when not exists (select 1 from public.invitations i where i.code = v_code);
+  end loop;
+
+  insert into public.invitations (group_id, code, role, created_by)
+  values (v_group, v_code, p_role, v_uid)
+  returning * into v_row;
+
+  return v_row;
 end;
 $$;
 
 create or replace function public.join_group(p_code text)
-returns void
-language plpgsql security definer set search_path = public, pg_temp
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
+  v_uid uuid := auth.uid();
+  v_code text := upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g'));
   v_inv public.invitations;
-  v_name text;
+  v_player uuid;
+  v_display text;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in.';
+  if v_uid is null then
+    raise exception 'You must be signed in.';
   end if;
 
-  perform pg_advisory_xact_lock(hashtext('turfxi:user:' || auth.uid()::text));
-
-  if exists (select 1 from public.players where user_id = auth.uid()) then
-    raise exception 'You already belong to a group.';
+  if length(v_code) < 4 then
+    raise exception 'Enter the invitation code.';
   end if;
+
+  -- Serialise redemption per code so one invitation cannot be used twice.
+  perform pg_advisory_xact_lock(hashtext('turfxi:invite:' || v_code));
 
   select * into v_inv
-  from public.invitations
-  where code = upper(regexp_replace(p_code, '[^A-Za-z0-9]', '', 'g'))
-  for update;
+    from public.invitations i
+   where i.code = v_code
+   for update;
 
   if v_inv.id is null then
-    raise exception 'Invitation code not found.';
+    raise exception 'That invitation code is not valid.';
   end if;
+
   if v_inv.used_by is not null then
     raise exception 'That invitation has already been used.';
   end if;
+
   if v_inv.expires_at < now() then
-    raise exception 'That invitation has expired.';
+    raise exception 'That invitation has expired. Ask the admin for a new one.';
   end if;
 
-  select coalesce(nullif(display_name, ''), 'Player') into v_name
-  from public.profiles where id = auth.uid();
+  if exists (select 1 from public.players p where p.user_id = v_uid) then
+    raise exception 'You already belong to a group.';
+  end if;
 
-  insert into public.players (group_id, user_id, name, role, active)
-  values (v_inv.group_id, auth.uid(), coalesce(v_name, 'Player'), v_inv.role, true);
+  if v_inv.role not in ('captain', 'player', 'scorer') then
+    raise exception 'That invitation cannot be used.';
+  end if;
+
+  select coalesce(nullif(p.display_name, ''), 'Player')
+    into v_display
+    from public.profiles p
+   where p.id = v_uid;
+
+  insert into public.players (group_id, user_id, name, role)
+  values (v_inv.group_id, v_uid, coalesce(v_display, 'Player'), v_inv.role)
+  returning id into v_player;
 
   update public.invitations
-  set used_by = auth.uid(), used_at = now()
-  where id = v_inv.id;
+     set used_by = v_uid, used_at = now()
+   where id = v_inv.id
+     and used_by is null;
+
+  if not found then
+    raise exception 'That invitation has already been used.';
+  end if;
+
+  return v_player;
 end;
 $$;
 
 create or replace function public.add_guest_player(p_name text)
-returns public.players
-language plpgsql security definer set search_path = public, pg_temp
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
-  v_group uuid := public.current_group_id();
-  v_player public.players;
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_name text := trim(coalesce(p_name, ''));
+  v_player uuid;
 begin
-  if v_group is null or not public.is_group_admin(v_group) then
-    raise exception 'Only an admin can add players.';
-  end if;
-  if length(trim(coalesce(p_name, ''))) = 0 then
-    raise exception 'Player name is required.';
+  if v_uid is null then
+    raise exception 'You must be signed in.';
   end if;
 
-  insert into public.players (group_id, user_id, name, role, active)
-  values (v_group, null, trim(p_name), 'player', true)
-  returning * into v_player;
+  if length(v_name) < 2 then
+    raise exception 'Enter the player name.';
+  end if;
+
+  select p.group_id into v_group
+    from public.players p
+   where p.user_id = v_uid
+   order by p.created_at
+   limit 1;
+
+  if v_group is null then
+    raise exception 'Join a group first.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can add players.';
+  end if;
+
+  insert into public.players (group_id, user_id, name, role)
+  values (v_group, null, v_name, 'player')
+  returning id into v_player;
 
   return v_player;
 end;
@@ -934,223 +1420,372 @@ $$;
 
 create or replace function public.assign_captains(p_week_id uuid, p_captain_ids uuid[])
 returns void
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
+  v_uid uuid := auth.uid();
   v_group uuid;
   v_status text;
   v_ids uuid[];
+  v_count integer;
   v_votes text[];
-  v_team_a uuid;
-  v_team_b uuid;
-  v_name_a text;
-  v_name_b text;
+  v_names text[];
+  v_team uuid;
+  v_a uuid;
+  v_b uuid;
+  v_i integer;
 begin
-  if auth.uid() is null then
-    raise exception 'Not signed in.';
+  if v_uid is null then
+    raise exception 'You must be signed in.';
   end if;
 
-  select group_id, status into v_group, v_status from public.weeks where id = p_week_id;
-  if v_group is null then
-    raise exception 'Week not found.';
-  end if;
-  if not public.is_group_admin(v_group) then
-    raise exception 'Only an admin can assign captains.';
-  end if;
-
-  -- Serialise captain assignment for this week. Two admins tapping at once can
-  -- no longer both rewrite the teams, and a concurrent freeze cannot slip in
-  -- between the checks below and the writes further down.
-  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text));
-
-  -- Re-read the week under the lock so every check below sees committed state.
-  select group_id, status into v_group, v_status from public.weeks where id = p_week_id;
-  if v_group is null then
-    raise exception 'Week not found.';
-  end if;
-  if not public.is_group_admin(v_group) then
-    raise exception 'Only an admin can assign captains.';
-  end if;
-  -- Never mutate a confirmed week, even though the definer bypasses RLS.
-  if v_status not in ('poll_open', 'captains_set') then
-    raise exception 'Teams are confirmed and locked for this week.';
-  end if;
-
-  select array_agg(distinct id) into v_ids from unnest(p_captain_ids) as id;
-  if v_ids is null or array_length(v_ids, 1) <> 2 then
+  if p_week_id is null or p_captain_ids is null then
     raise exception 'Pick exactly two different captains.';
   end if;
 
-  -- Both captains must be active members of this group.
-  if exists (
-    select 1 from unnest(v_ids) as id
-    where not exists (
-      select 1 from public.players
-      where players.id = id and players.group_id = v_group and players.active
-    )
-  ) then
+  -- Identical expression in every week workflow function: captains, reset,
+  -- freeze and result all serialise on the same per-week lock.
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = p_week_id;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can assign captains.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
+    raise exception 'Teams are already confirmed for this week.';
+  end if;
+
+  select array_agg(distinct captain_id order by captain_id) into v_ids
+    from unnest(p_captain_ids) as captain_id
+   where captain_id is not null;
+
+  if coalesce(array_length(v_ids, 1), 0) <> 2 then
+    raise exception 'Pick exactly two different captains.';
+  end if;
+
+  -- Eligibility, all re-checked under the lock before anything is written.
+  select count(*) into v_count
+    from public.players p
+   where p.id = any (v_ids)
+     and p.group_id = v_group
+     and p.active;
+
+  if v_count <> 2 then
     raise exception 'Both captains must be active players in this group.';
   end if;
 
-  -- Both captains must also be IN for this week. A missing vote is treated as
-  -- OUT, so a captain who has not voted cannot be assigned.
   select array_agg(coalesce(a.status, 'out')) into v_votes
-  from unnest(v_ids) as id
-  left join public.availability a on a.player_id = id and a.week_id = p_week_id;
-  if 'in' <> all (v_votes) then
+    from unnest(v_ids) as captain_id
+    left join public.availability a
+      on a.player_id = captain_id and a.week_id = p_week_id;
+
+  if v_votes is null or 'in' <> all (v_votes) then
     raise exception 'Both captains must be marked IN for this week.';
   end if;
 
-  -- Team selection unlocks at ten IN players, so captains cannot be assigned
-  -- before the poll can actually field two teams.
   if public.count_available_players(p_week_id) < 10 then
     raise exception 'Captain assignment opens once at least 10 players are IN for this week.';
   end if;
 
-  -- Everything below is one all-or-nothing rewrite: if any statement raises,
-  -- the transaction rolls back, including these deletes.
+  -- Destructive work starts only after every check above has passed.
   delete from public.matches where week_id = p_week_id;
   delete from public.teams where week_id = p_week_id;
 
-  update public.players set role = 'player'
-  where group_id = v_group and role = 'captain' and id <> all (v_ids);
+  update public.players p
+     set role = 'captain'
+   where p.id = any (v_ids)
+     and p.group_id = v_group;
 
-  update public.players set role = 'captain' where id = any (v_ids);
+  select array_agg(public.team_name_for(p.name) order by p.name) into v_names
+    from public.players p
+   where p.id = any (v_ids);
 
-  select name into v_name_a from public.players where id = v_ids[1];
-  select name into v_name_b from public.players where id = v_ids[2];
+  if v_names is null or array_length(v_names, 1) <> 2 then
+    raise exception 'Both captains must be active players in this group.';
+  end if;
 
-  insert into public.teams (week_id, captain_player_id, name)
-  values (p_week_id, v_ids[1], split_part(v_name_a, ' ', 1) || '''s XI')
-  returning id into v_team_a;
+  if v_names[1] = v_names[2] then
+    select array_agg(p.name || '''s XI' order by p.name) into v_names
+      from public.players p
+     where p.id = any (v_ids);
+  end if;
 
-  insert into public.teams (week_id, captain_player_id, name)
-  values (p_week_id, v_ids[2], split_part(v_name_b, ' ', 1) || '''s XI')
-  returning id into v_team_b;
+  for v_i in 1..2 loop
+    insert into public.teams (week_id, captain_player_id, name)
+    values (p_week_id, v_ids[v_i], v_names[v_i])
+    returning id into v_team;
 
-  update public.weeks
-  set status = 'captains_set', captains_set_at = now()
-  where id = p_week_id;
+    if v_i = 1 then
+      v_a := v_team;
+    else
+      v_b := v_team;
+    end if;
+  end loop;
 
-  insert into public.matches (group_id, week_id, team_a_id, team_b_id, status)
-  values (v_group, p_week_id, v_team_a, v_team_b, 'scheduled');
+  insert into public.matches (group_id, week_id, team_a_id, team_b_id)
+  values (v_group, p_week_id, v_a, v_b)
+  on conflict (week_id) do nothing;
+
+  update public.weeks w
+     set status = 'captains_set', captains_set_at = now()
+   where w.id = p_week_id;
 end;
 $$;
 
 create or replace function public.clear_captains(p_week_id uuid)
 returns void
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
+  v_uid uuid := auth.uid();
   v_group uuid;
   v_status text;
 begin
-  select group_id, status into v_group, v_status from public.weeks where id = p_week_id;
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  if p_week_id is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = p_week_id;
+
   if v_group is null then
-    raise exception 'Week not found.';
+    raise exception 'Match week not found.';
   end if;
+
   if not public.is_group_admin(v_group) then
-    raise exception 'Only an admin can reset the captains.';
+    raise exception 'Only the group admin can reset captains.';
   end if;
+
   if v_status not in ('poll_open', 'captains_set') then
-    raise exception 'Teams are confirmed and locked for this week.';
+    raise exception 'Teams are already confirmed for this week.';
   end if;
 
   delete from public.matches where week_id = p_week_id;
   delete from public.teams where week_id = p_week_id;
 
-  update public.players set role = 'player' where group_id = v_group and role = 'captain';
+  update public.players p
+     set role = 'player'
+   where p.group_id = v_group
+     and p.role = 'captain';
 
-  update public.weeks
-  set status = 'poll_open', captains_set_at = null, frozen_at = null
-  where id = p_week_id;
+  update public.weeks w
+     set status = 'poll_open', captains_set_at = null
+   where w.id = p_week_id;
 end;
 $$;
 
 create or replace function public.freeze_week(p_week_id uuid)
 returns void
-language plpgsql security definer set search_path = public, pg_temp
+language plpgsql
+security definer
+set search_path = public, pg_temp
 as $$
 declare
+  v_uid uuid := auth.uid();
   v_group uuid;
   v_status text;
-  v_teams int;
-  v_a int;
-  v_b int;
+  v_teams integer;
+  v_a integer;
+  v_b integer;
   v_team record;
-  v_team_a uuid;
-  v_team_b uuid;
 begin
-  select group_id, status into v_group, v_status from public.weeks where id = p_week_id;
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  if p_week_id is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = p_week_id;
+
   if v_group is null then
-    raise exception 'Week not found.';
+    raise exception 'Match week not found.';
   end if;
+
   if not public.is_group_admin(v_group) then
-    raise exception 'Only an admin can confirm teams.';
+    raise exception 'Only the group admin can confirm teams.';
   end if;
-  if v_status = 'completed' then
-    raise exception 'This week is already completed.';
-  end if;
+
   if v_status = 'frozen' then
     return;
   end if;
 
-  select count(*) into v_teams from public.teams where week_id = p_week_id;
+  if v_status <> 'captains_set' then
+    raise exception 'Assign two captains before confirming teams.';
+  end if;
+
+  select count(*) into v_teams from public.teams t where t.week_id = p_week_id;
+
   if v_teams <> 2 then
-    raise exception 'Two teams are required before confirming.';
+    raise exception 'Exactly two teams are required before confirming.';
   end if;
 
-  select id into v_team_a from public.teams where week_id = p_week_id order by created_at limit 1;
-  select id into v_team_b from public.teams where week_id = p_week_id order by created_at desc limit 1;
-
-  if exists (
-    select 1
-    from public.team_members tm
-    join public.players p on p.id = tm.player_id
-    where tm.team_id in (v_team_a, v_team_b) and p.group_id <> v_group
-  ) then
-    raise exception 'Every selected player must belong to this group.';
-  end if;
-
-  -- Both captains must appear on their own team's sheet. A captain counts as
-  -- fielded even when the row is flagged as a substitute, so captain plus four
-  -- substitutes still satisfies the minimum checked below.
   for v_team in
     select t.id, t.name, t.captain_player_id
-    from public.teams t
-    where t.week_id = p_week_id
+      from public.teams t
+     where t.week_id = p_week_id
   loop
     if not exists (
       select 1 from public.team_members tm
-      where tm.team_id = v_team.id and tm.player_id = v_team.captain_player_id
+       where tm.team_id = v_team.id
+         and tm.player_id = v_team.captain_player_id
     ) then
       raise exception 'Captain % must be selected in their own team before confirming.', v_team.name;
     end if;
   end loop;
 
-  -- Fielded players only: substitutes never count towards the equal-sides rule.
-  select count(*) into v_a from public.team_members where team_id = v_team_a and not is_substitute;
-  select count(*) into v_b from public.team_members where team_id = v_team_b and not is_substitute;
+  select count(*) into v_a
+    from public.team_members tm
+    join public.teams t on t.id = tm.team_id
+   where t.week_id = p_week_id
+     and not tm.is_substitute
+     and t.id = (select t2.id from public.teams t2 where t2.week_id = p_week_id order by t2.created_at, t2.id limit 1);
+
+  select count(*) into v_b
+    from public.team_members tm
+    join public.teams t on t.id = tm.team_id
+   where t.week_id = p_week_id
+     and not tm.is_substitute
+     and t.id = (select t2.id from public.teams t2 where t2.week_id = p_week_id order by t2.created_at, t2.id offset 1 limit 1);
 
   if v_a < 5 or v_b < 5 then
     raise exception 'Each team needs at least 5 fielded players.';
   end if;
+
   if v_a <> v_b then
-    raise exception 'Fielded team sizes must be equal before confirming.';
+    raise exception 'Both teams must field the same number of players.';
   end if;
 
-  update public.weeks
-  set status = 'frozen', frozen_at = now()
-  where id = p_week_id;
+  update public.weeks w
+     set status = 'frozen', frozen_at = now()
+   where w.id = p_week_id
+     and w.status = 'captains_set';
 
-  insert into public.matches (group_id, week_id, team_a_id, team_b_id, status)
-  values (v_group, p_week_id, v_team_a, v_team_b, 'scheduled')
+  if not found then
+    raise exception 'Teams are already confirmed for this week.';
+  end if;
+
+  -- Confirming must never create a second match for the week.
+  insert into public.matches (group_id, week_id, team_a_id, team_b_id)
+  select v_group, p_week_id, min(t.id), max(t.id)
+    from public.teams t
+   where t.week_id = p_week_id
+  having count(*) = 2
   on conflict (week_id) do nothing;
 end;
 $$;
 
--- ------------------------------------------------------------- permissions ---
--- Workflow RPCs: authenticated users only.
+-- Saves the result and completes the week in one transaction, so a scorer can
+-- never complete a week without a result (or vice versa).
+create or replace function public.save_match_result(p_match_id uuid, p_result jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_match public.matches;
+  v_week_status text;
+begin
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  if p_match_id is null then
+    raise exception 'Match not found.';
+  end if;
+
+  select * into v_match from public.matches m where m.id = p_match_id;
+
+  if v_match.id is null then
+    raise exception 'Match not found.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_match.week_id::text));
+
+  select m.*, w.status into v_match, v_week_status
+    from public.matches m
+    join public.weeks w on w.id = m.week_id
+   where m.id = p_match_id;
+
+  if v_match.id is null then
+    raise exception 'Match not found.';
+  end if;
+
+  if not (
+    public.is_group_admin(v_match.group_id)
+    or exists (
+      select 1 from public.players p
+       where p.id = v_match.scorer_player_id and p.user_id = v_uid
+    )
+  ) then
+    raise exception 'Only the assigned scorer or the admin can save this result.';
+  end if;
+
+  if v_match.status = 'completed' or v_week_status = 'completed' then
+    raise exception 'A completed match can no longer be changed.';
+  end if;
+
+  if v_week_status <> 'frozen' then
+    raise exception 'Confirm the teams before saving the result.';
+  end if;
+
+  if p_result is null or jsonb_typeof(p_result) <> 'object' then
+    raise exception 'A match result is required.';
+  end if;
+
+  if (p_result ->> 'teamAId')::uuid is distinct from v_match.team_a_id
+     or (p_result ->> 'teamBId')::uuid is distinct from v_match.team_b_id then
+    raise exception 'The result does not match the confirmed teams.';
+  end if;
+
+  update public.matches m
+     set result = p_result,
+         status = 'completed',
+         played_on = coalesce(m.played_on, current_date)
+   where m.id = p_match_id;
+
+  update public.weeks w
+     set status = 'completed', completed_at = now()
+   where w.id = v_match.week_id
+     and w.status = 'frozen';
+
+  -- Clear the "changed to OUT after selection" review flags for the week.
+  update public.availability a
+     set flagged = false
+   where a.week_id = v_match.week_id
+     and a.flagged;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Function privileges
+-- ---------------------------------------------------------------------------
 revoke all on function public.create_group(text) from public, anon;
 revoke all on function public.create_invitation(text) from public, anon;
 revoke all on function public.join_group(text) from public, anon;
@@ -1158,6 +1793,7 @@ revoke all on function public.add_guest_player(text) from public, anon;
 revoke all on function public.assign_captains(uuid, uuid[]) from public, anon;
 revoke all on function public.clear_captains(uuid) from public, anon;
 revoke all on function public.freeze_week(uuid) from public, anon;
+revoke all on function public.save_match_result(uuid, jsonb) from public, anon;
 
 grant execute on function public.create_group(text) to authenticated;
 grant execute on function public.create_invitation(text) to authenticated;
@@ -1166,8 +1802,8 @@ grant execute on function public.add_guest_player(text) to authenticated;
 grant execute on function public.assign_captains(uuid, uuid[]) to authenticated;
 grant execute on function public.clear_captains(uuid) to authenticated;
 grant execute on function public.freeze_week(uuid) to authenticated;
+grant execute on function public.save_match_result(uuid, jsonb) to authenticated;
 
--- RLS helpers: needed by authenticated policy checks, never by anon.
 revoke all on function public.current_player_id() from public, anon;
 revoke all on function public.current_group_id() from public, anon;
 revoke all on function public.is_group_member(uuid) from public, anon;
@@ -1196,51 +1832,69 @@ grant execute on function public.is_week_scorer(uuid) to authenticated;
 grant execute on function public.week_is_editable(uuid) to authenticated;
 grant execute on function public.count_available_players(uuid) to authenticated;
 
--- Trigger functions are only ever invoked by the table triggers.
+-- Trigger functions are never callable by API users, not even signed-in ones.
 revoke all on function public.handle_new_user() from public, anon, authenticated;
+revoke all on function public.guard_profile_write() from public, anon, authenticated;
 revoke all on function public.guard_player_update() from public, anon, authenticated;
+revoke all on function public.guard_player_delete() from public, anon, authenticated;
 revoke all on function public.guard_team_row() from public, anon, authenticated;
 revoke all on function public.guard_team_member_write() from public, anon, authenticated;
 revoke all on function public.guard_availability_write() from public, anon, authenticated;
 revoke all on function public.guard_week_update() from public, anon, authenticated;
 revoke all on function public.guard_match_write() from public, anon, authenticated;
+revoke all on function public.guard_group_delete() from public, anon, authenticated;
+revoke all on function public.guard_invitation_write() from public, anon, authenticated;
 
--- The replaced validator from the first revision must not linger.
-drop function if exists public.validate_team_member();
-
--- Anonymous clients have no business reading application tables directly.
+-- ---------------------------------------------------------------------------
+-- Table privileges: nothing for anon, only the verbs the app uses for
+-- authenticated. RLS still filters every row on top of this.
+-- ---------------------------------------------------------------------------
 revoke all on all tables in schema public from anon;
+revoke all on all sequences in schema public from anon;
 
--- ---------------------------------------------------------------- realtime ---
+revoke all on all tables in schema public from authenticated;
+grant select, insert, update on public.profiles to authenticated;
+grant select, insert, update, delete on public.groups to authenticated;
+grant select, insert, update, delete on public.players to authenticated;
+grant select, insert, delete on public.invitations to authenticated;
+grant select, insert, update, delete on public.weeks to authenticated;
+grant select, insert, update on public.availability to authenticated;
+grant select, insert, update, delete on public.teams to authenticated;
+grant select, insert, update, delete on public.team_members to authenticated;
+grant select, insert, update on public.matches to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Realtime: idempotent — only tables missing from the publication are added,
+-- and a project without the supabase_realtime publication is left alone.
+-- ---------------------------------------------------------------------------
 do $$
+declare
+  v_table text;
+  v_tables text[] := array[
+    'players',
+    'weeks',
+    'availability',
+    'teams',
+    'team_members',
+    'matches',
+    'invitations'
+  ];
 begin
-  begin
-    alter publication supabase_realtime add table public.players;
-  exception when duplicate_object then null;
-  end;
-  begin
-    alter publication supabase_realtime add table public.weeks;
-  exception when duplicate_object then null;
-  end;
-  begin
-    alter publication supabase_realtime add table public.availability;
-  exception when duplicate_object then null;
-  end;
-  begin
-    alter publication supabase_realtime add table public.teams;
-  exception when duplicate_object then null;
-  end;
-  begin
-    alter publication supabase_realtime add table public.team_members;
-  exception when duplicate_object then null;
-  end;
-  begin
-    alter publication supabase_realtime add table public.matches;
-  exception when duplicate_object then null;
-  end;
-  begin
-    alter publication supabase_realtime add table public.invitations;
-  exception when duplicate_object then null;
-  end;
+  if not exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    raise notice 'Publication supabase_realtime not found; skipping realtime setup.';
+    return;
+  end if;
+
+  foreach v_table in array v_tables loop
+    if not exists (
+      select 1
+        from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = v_table
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', v_table);
+    end if;
+  end loop;
 end;
 $$;
