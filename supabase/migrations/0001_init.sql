@@ -346,6 +346,7 @@ declare
   v_group uuid;
   v_status text;
   v_vote text;
+  v_self uuid;
 begin
   if tg_op = 'DELETE' then
     v_team := old.team_id;
@@ -394,6 +395,12 @@ begin
     raise exception 'Only players marked IN can be selected.';
   end if;
 
+  if tg_op = 'UPDATE' then
+    v_self := old.id;
+  else
+    v_self := null;
+  end if;
+
   if exists (
     select 1
     from public.team_members tm
@@ -401,7 +408,7 @@ begin
     where t.week_id = v_week
       and tm.player_id = v_player
       and tm.team_id <> v_team
-      and (tg_op = 'INSERT' or tm.id <> old.id)
+      and tm.id is distinct from v_self
   ) then
     raise exception 'That player is already in the other team.';
   end if;
@@ -452,6 +459,7 @@ end;
 $$;
 
 drop trigger if exists availability_guard_write on public.availability;
+drop trigger if exists availability_validate on public.availability;
 create trigger availability_guard_write
   before insert or update on public.availability
   for each row execute function public.guard_availability_write();
@@ -548,6 +556,8 @@ end;
 $$;
 
 drop trigger if exists matches_guard_update on public.matches;
+drop trigger if exists matches_guard_insert on public.matches;
+drop trigger if exists matches_guard_write on public.matches;
 create trigger matches_guard_write
   before insert or update on public.matches
   for each row execute function public.guard_match_write();
@@ -657,6 +667,7 @@ create policy availability_select on public.availability for select to authentic
   using (public.is_group_member(public.week_group_id(week_id)));
 
 drop policy if exists availability_write on public.availability;
+drop policy if exists availability_insert on public.availability;
 create policy availability_write on public.availability for insert to authenticated
   with check (
     public.week_is_editable(week_id)
