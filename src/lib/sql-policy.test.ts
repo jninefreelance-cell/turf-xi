@@ -693,3 +693,148 @@ describe('final audit corrections', () => {
     expect(adapterSource).toContain('p_result: result');
   });
 });
+
+describe('direct update bypass guards', () => {
+  const weekGuard = () => fn('guard_week_update');
+  const matchGuard = () => fn('guard_match_write');
+
+  it('enforces the four workflow transitions for admins as well', () => {
+    const body = weekGuard();
+
+    const pairs = [...body.matchAll(/\(old\.status = '(\w+)' and new\.status = '(\w+)'\)/g)].map(
+      (m) => `${m[1]}->${m[2]}`,
+    );
+
+    expect(pairs.sort()).toEqual(
+      ['captains_set->frozen', 'captains_set->poll_open', 'frozen->completed', 'poll_open->captains_set'].sort(),
+    );
+
+    expect(body).toContain("raise exception 'Invalid week status transition: % to %.', old.status, new.status;");
+
+    // The matrix must run before the caller's role is even resolved, and the
+    // old "admins may set any status" branch must be gone.
+    expect(body).not.toContain('if v_admin then');
+    const matrixAt = indexOfOrFail(body, 'Invalid week status transition');
+    const adminAt = indexOfOrFail(body, 'v_admin := public.is_group_admin(old.group_id);');
+    expect(matrixAt).toBeLessThan(adminAt);
+  });
+
+  it('rejects status jumps such as poll_open to frozen or completed', () => {
+    const body = weekGuard();
+    const matrix = body.slice(
+      indexOfOrFail(body, 'v_status_changed := new.status <> old.status;'),
+      indexOfOrFail(body, 'The workflow timestamps do not match the week status.'),
+    );
+
+    expect(matrix).toContain("new.status <> old.status");
+    // Jumping straight to a later stage is not one of the allowed pairs.
+    expect(matrix).not.toContain("old.status = 'poll_open' and new.status = 'frozen'");
+    expect(matrix).not.toContain("old.status = 'poll_open' and new.status = 'completed'");
+    expect(matrix).not.toContain("old.status = 'frozen' and new.status = 'captains_set'");
+    expect(matrix).not.toContain("old.status = 'completed' and new.status");
+    expect(body).toContain("raise exception 'A completed week cannot be reopened.';");
+  });
+
+  it('binds every workflow timestamp to its own transition', () => {
+    const body = weekGuard();
+
+    expect(body).toContain("raise exception 'The workflow timestamps do not match the week status.';");
+    expect(body).toContain("raise exception 'The captain assignment time is set by the captain workflow.';");
+    expect(body).toContain("raise exception 'The confirmation time is set by the confirmation workflow.';");
+    expect(body).toContain("raise exception 'The completion time is set by the result workflow.';");
+    expect(body).toContain("raise exception 'The workflow timestamps are out of order.';");
+
+    // frozen_at may only be stamped by captains_set -> frozen.
+    const frozenBinding = indexOfOrFail(body, 'The confirmation time is set by the confirmation workflow.');
+    const frozenRule = body.slice(frozenBinding - 400, frozenBinding);
+    expect(frozenRule).toContain("old.status = 'captains_set' and new.status = 'frozen'");
+
+    // completed_at may only be stamped by frozen -> completed.
+    const doneBinding = indexOfOrFail(body, 'The completion time is set by the result workflow.');
+    const doneRule = body.slice(doneBinding - 400, doneBinding);
+    expect(doneRule).toContain("old.status = 'frozen' and new.status = 'completed'");
+
+    // The poll opening time cannot be moved once the poll stage is over.
+    expect(body).toContain("if old.status <> 'poll_open'");
+    expect(body).toContain("or new.poll_opened_at < old.poll_opened_at then");
+
+    // Timestamp rules run before the admin check, so admins cannot edit them.
+    const timestampsAt = indexOfOrFail(body, 'The workflow timestamps do not match the week status.');
+    const adminAt = indexOfOrFail(body, 'v_admin := public.is_group_admin(old.group_id);');
+    expect(timestampsAt).toBeLessThan(adminAt);
+  });
+
+  it('requires a stored result before a week can be completed', () => {
+    const body = weekGuard();
+
+    expect(body).toContain('select * into v_match from public.matches m where m.week_id = old.id;');
+    expect(body).toContain("v_match.status <> 'completed'");
+    expect(body).toContain('not public.match_has_result(v_match.result)');
+    expect(body).toContain("raise exception 'Save the match result to complete this week.';");
+
+    const completionGate = indexOfOrFail(body, "if old.status = 'frozen' and new.status = 'completed' then");
+    expect(completionGate).toBeLessThan(indexOfOrFail(body, 'Save the match result to complete this week.'));
+  });
+
+  it('refuses a direct match completion without a valid result', () => {
+    const body = matchGuard();
+
+    expect(body).toContain('if not public.match_has_result(new.result) then');
+    expect(body).toContain("raise exception 'A match result is required to complete the match.';");
+    expect(body).toContain("raise exception 'The result can be saved once the teams are confirmed.';");
+    expect(body).toContain("raise exception 'The result is saved when the match is completed.';");
+    expect(body).toContain("raise exception 'The play date is set when the result is saved.';");
+    expect(body).toContain("raise exception 'The match can only be completed.';");
+    expect(body).toContain("raise exception 'A match is created without a result.';");
+
+    // No admin shortcut around the result requirement.
+    expect(body).not.toContain('if v_admin then');
+    const resultAt = indexOfOrFail(body, 'A match result is required to complete the match.');
+    const permissionAt = indexOfOrFail(body, 'Only the assigned scorer or the admin can change this match.');
+    expect(permissionAt).toBeLessThan(resultAt);
+  });
+
+  it('locks confirmed teams and match identity for admins too', () => {
+    const body = matchGuard();
+
+    expect(body).toContain("raise exception 'The confirmed teams cannot be changed.';");
+    expect(body).toContain('or new.team_a_id <> old.team_a_id');
+    expect(body).toContain('or new.team_b_id <> old.team_b_id');
+    expect(body).toContain('or new.week_id <> old.week_id');
+    expect(body).toContain('or new.group_id <> old.group_id');
+
+    // The pinning is universal: the old scorer-only setup rule is gone.
+    expect(body).not.toContain('The scorer cannot change the match setup.');
+
+    const teamsAt = indexOfOrFail(body, 'The confirmed teams cannot be changed.');
+    const statusAt = indexOfOrFail(body, 'The match can only be completed.');
+    expect(teamsAt).toBeLessThan(statusAt);
+  });
+
+  it('keeps the legitimate RPC workflows and adapter calls intact', () => {
+    // Every status write lives in exactly one workflow function.
+    expect(fn('assign_captains')).toContain("set status = 'captains_set', captains_set_at = now()");
+    expect(fn('clear_captains')).toContain("set status = 'poll_open', captains_set_at = null");
+    expect(fn('freeze_week')).toContain("set status = 'frozen', frozen_at = now()");
+    expect(fn('save_match_result')).toContain("set status = 'completed', completed_at = now()");
+
+    // The adapter never writes workflow state directly.
+    expect(adapterSource).not.toContain(".from('weeks').update(");
+    expect(adapterSource).not.toContain(".from('matches').update({ status");
+    expect(adapterSource).toContain("rpc('assign_captains'");
+    expect(adapterSource).toContain("rpc('clear_captains'");
+    expect(adapterSource).toContain("rpc('freeze_week'");
+
+    // assignScorer still updates the scorer column directly, so the guard must
+    // keep permitting that until the match is completed.
+    expect(adapterSource).toContain(".from('matches')");
+    expect(adapterSource).toContain('scorer_player_id: playerId');
+  });
+
+  it('only accepts a real JSON result object as a stored result', () => {
+    const body = fn('match_has_result');
+    expect(body).toContain("jsonb_typeof(p_result) = 'object'");
+    expect(body).toContain("p_result <> '{}'::jsonb");
+    expect(sql).toContain('revoke all on function public.match_has_result(jsonb) from public, anon');
+  });
+});
