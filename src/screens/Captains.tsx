@@ -11,7 +11,7 @@ import {
   Pill,
   RoleBadge,
 } from '../components/ui';
-import { inPlayerIds, teamNameFor, teamsForWeek, voteFor } from '../lib/domain';
+import { inPlayerIds, teamsForWeek, voteFor } from '../lib/domain';
 import { VOTE_LABEL, VOTE_TONE, WEEK_STATUS_LABEL, WEEK_STATUS_TONE } from '../lib/labels';
 
 export default function Captains() {
