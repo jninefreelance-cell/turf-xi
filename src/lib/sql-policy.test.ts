@@ -134,6 +134,78 @@ describe('selection always validates group membership', () => {
   });
 });
 
+const TEN_IN_GATE = 'public.count_available_players(p_week_id) < 10';
+
+describe('assign_captains requires a full IN poll and IN captains', () => {
+  it('counts active IN players for the week and refuses fewer than ten', () => {
+    const helper = fn('count_available_players');
+    expect(helper).toContain("a.status = 'in'");
+    expect(helper).toContain('p.active');
+    expect(helper).toContain('a.week_id = p_week');
+
+    const assign = fn('assign_captains');
+    expect(assign).toContain(`if ${TEN_IN_GATE} then`);
+    expect(assign).toContain('Captain assignment opens once at least 10 players are IN for this week.');
+    // The gate must be evaluated before anything is destroyed.
+    expect(assign.indexOf(TEN_IN_GATE)).toBeGreaterThan(-1);
+    expect(assign.indexOf(TEN_IN_GATE)).toBeLessThan(assign.indexOf('delete from public.matches'));
+  });
+
+  it('requires both captains to be active, in this group, and marked IN', () => {
+    const assign = fn('assign_captains');
+    expect(assign).toContain('players.group_id = v_group and players.active');
+    expect(assign).toContain('Both captains must be active players in this group.');
+
+    // A captain without a vote row must not pass: the left join defaults to OUT.
+    expect(assign).toContain("select array_agg(coalesce(a.status, 'out')) into v_votes");
+    expect(assign).toContain('left join public.availability a on a.player_id = id and a.week_id = p_week_id');
+    expect(assign).toContain("if 'in' <> all (v_votes) then");
+    expect(assign).toContain('Both captains must be marked IN for this week.');
+    expect(assign.indexOf("'in' <> all (v_votes)")).toBeLessThan(
+      assign.indexOf('delete from public.matches'),
+    );
+  });
+
+  it('stays atomic: one advisory lock, caller checked, status re-read under it', () => {
+    const assign = fn('assign_captains');
+    expect(assign).toContain("perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text))");
+    expect(assign.match(/pg_advisory_xact_lock/g)).toHaveLength(1);
+    expect(assign).toContain("if auth.uid() is null then raise exception 'Not signed in.';");
+
+    const lock = assign.indexOf('pg_advisory_xact_lock');
+    expect(assign.indexOf('Only an admin can assign captains.')).toBeLessThan(lock);
+    // The editable-status check runs after the lock is taken, on committed state.
+    expect(lock).toBeLessThan(assign.indexOf("v_status not in ('poll_open', 'captains_set')"));
+
+    // Still exactly one rewrite of teams and one match row, inside the same call.
+    expect(assign.match(/delete from public.teams where week_id = p_week_id/g)).toHaveLength(1);
+    expect(assign).toContain("set status = 'captains_set', captains_set_at = now()");
+    expect(assign).toContain("values (v_group, p_week_id, v_team_a, v_team_b, 'scheduled')");
+  });
+});
+
+describe('freeze_week verifies captains and keeps team sizes intact', () => {
+  it('requires each captain to be selected in their own team', () => {
+    const freeze = fn('freeze_week');
+    expect(freeze).toContain('tm.team_id = v_team.id and tm.player_id = v_team.captain_player_id');
+    expect(freeze).toContain('must be selected in their own team before confirming');
+    // The captain check must run before the week is frozen.
+    expect(freeze.indexOf('v_team.captain_player_id')).toBeGreaterThan(-1);
+    expect(freeze.indexOf('v_team.captain_player_id')).toBeLessThan(
+      freeze.indexOf("set status = 'frozen', frozen_at = now()"),
+    );
+  });
+
+  it('keeps equal fielded sides of at least five and leaves substitutes out', () => {
+    const freeze = fn('freeze_week');
+    expect(freeze).toContain('and not is_substitute');
+    expect(freeze).toContain('v_a < 5 or v_b < 5');
+    expect(freeze).toContain('v_a <> v_b');
+    expect(freeze).toContain('v_teams <> 2');
+    expect(freeze).toContain('on conflict (week_id) do nothing');
+  });
+});
+
 describe('policies, definer functions and RPC grants are locked down', () => {
   it('never ships an always-true policy', () => {
     expect(flatSql).not.toMatch(/using \(\s*true\s*\)/i);
@@ -195,6 +267,7 @@ describe('policies, definer functions and RPC grants are locked down', () => {
       'team_group_id(uuid)',
       'is_team_captain(uuid)',
       'week_is_editable(uuid)',
+      'count_available_players(uuid)',
     ]) {
       expect(flatSql).toContain(`revoke all on function public.${helper} from public, anon`);
       expect(flatSql).toContain(`grant execute on function public.${helper} to authenticated`);
@@ -255,6 +328,7 @@ describe('existing TURF XI workflow is preserved', () => {
     expect(policy('weeks', 'weeks_insert')).toContain('public.is_group_admin(group_id)');
     const assign = fn('assign_captains');
     expect(assign).toContain('array_length(v_ids, 1) <> 2');
+    expect(assign).toContain(TEN_IN_GATE);
     expect(assign).toContain("set status = 'captains_set', captains_set_at = now()");
     expect(assign).toContain("values (v_group, p_week_id, v_team_a, v_team_b, 'scheduled')");
   });
@@ -265,6 +339,7 @@ describe('existing TURF XI workflow is preserved', () => {
     expect(freeze).toContain('v_a < 5 or v_b < 5');
     expect(freeze).toContain('v_a <> v_b');
     expect(freeze).toContain('v_teams <> 2');
+    expect(freeze).toContain('tm.player_id = v_team.captain_player_id');
   });
 
   it('captains and admins keep team editing before confirmation', () => {
