@@ -16,7 +16,6 @@ import type {
 } from '../types';
 import type { DataAdapter, PlayerPatch } from './types';
 import { validateTeams } from '../domain';
-import { isoDate } from '../format';
 
 /**
  * Supabase adapter. Implements the same contract as the on-device adapter, so
