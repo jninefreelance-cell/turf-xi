@@ -555,24 +555,14 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
     },
 
     async saveResult(_session, matchId, result) {
-      const { data, error } = await client
-        .from('matches')
-        .update({
-          result,
-          status: 'completed',
-          played_on: isoDate(new Date()),
-        })
-        .eq('id', matchId)
-        .select('week_id')
-        .single();
+      // One atomic call: the result, the match completion, the week completion
+      // and the review-flag reset all land together or not at all, and the
+      // database enforces the scorer-only, frozen-week rules itself.
+      const { error } = await client.rpc('save_match_result', {
+        p_match_id: matchId,
+        p_result: result,
+      });
       if (error) fail('Could not save the result', error);
-      const weekId = (data as { week_id: string }).week_id;
-      const weekUpdate = await client
-        .from('weeks')
-        .update({ status: 'completed', completed_at: new Date().toISOString() })
-        .eq('id', weekId);
-      if (weekUpdate.error) fail('Result saved but the week could not be completed', weekUpdate.error);
-      await client.from('availability').update({ flagged: false }).eq('week_id', weekId);
     },
   };
 }
