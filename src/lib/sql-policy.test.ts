@@ -223,9 +223,11 @@ describe('week workflow lock ordering', () => {
   it('re-reads the match and week after taking the lock in save_match_result', () => {
     const body = fn('save_match_result');
     const lock = indexOfOrFail(body, LOCK);
-    const rereadMatch = indexOfOrFail(body, 'select * into v_match from public.matches');
+    // The last match read is the post-lock re-read; the week status is read
+    // only after the lock.
+    const rereadMatch = body.lastIndexOf('select * into v_match from public.matches');
     const rereadWeek = indexOfOrFail(body, 'select w.status into v_week_status');
-    expect(lock).toBeLessThan(rereadMatch);
+    expect(rereadMatch).toBeGreaterThan(lock);
     expect(lock).toBeLessThan(rereadWeek);
     expect(body).toContain('if v_uid is null then');
     expect(body).toContain('Only the assigned scorer or the admin can save this result.');
