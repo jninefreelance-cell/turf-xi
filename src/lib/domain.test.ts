@@ -195,6 +195,7 @@ describe('match helpers', () => {
         teamB: { runs: 118, wickets: 9, overs: 16 },
         winnerTeamId: 'team-a',
         playerOfMatchId: 'p3',
+        notes: null,
       },
       teamList,
       { p3: 'Arun' },
