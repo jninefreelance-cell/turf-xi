@@ -772,6 +772,21 @@ for each row execute function public.guard_availability_write();
 
 -- Weeks: new weeks always start as an open poll; status only moves forward;
 -- the scorer may only complete the week, never touch the setup.
+-- A stored result counts only when it is a JSON object with actual content.
+-- Shared by the week guard and the match guard.
+create or replace function public.match_has_result(p_result jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select p_result is not null
+     and jsonb_typeof(p_result) = 'object'
+     and p_result <> '{}'::jsonb;
+$$;
+
+revoke all on function public.match_has_result(jsonb) from public, anon;
+
 create or replace function public.guard_week_update()
 returns trigger
 language plpgsql
@@ -780,10 +795,18 @@ set search_path = public, pg_temp
 as $$
 declare
   v_admin boolean;
+  v_match public.matches;
+  v_status_changed boolean;
+  v_timestamps_ok boolean;
 begin
   if tg_op = 'INSERT' then
     if new.status <> 'poll_open' then
       raise exception 'A new week must start with an open poll.';
+    end if;
+    if new.captains_set_at is not null
+       or new.frozen_at is not null
+       or new.completed_at is not null then
+      raise exception 'A new week cannot start with workflow timestamps.';
     end if;
     if not public.is_group_admin(new.group_id) then
       raise exception 'Only the group admin can open a poll.';
@@ -813,30 +836,115 @@ begin
     raise exception 'A week id cannot change.';
   end if;
 
-  v_admin := public.is_group_admin(old.group_id);
-
-  if v_admin then
-    if old.status = 'completed' then
-      raise exception 'A completed week cannot be reopened.';
+  -- The poll opening time is stamped when the poll is opened. Re-opening an
+  -- already open poll may move it forward, never backwards; once the week has
+  -- moved past the poll it can no longer be touched.
+  if new.poll_opened_at is distinct from old.poll_opened_at then
+    if old.status <> 'poll_open'
+       or new.status <> 'poll_open'
+       or new.poll_opened_at < old.poll_opened_at then
+      raise exception 'The poll opening time cannot be changed now.';
     end if;
-    if old.status = 'frozen' and new.status not in ('frozen', 'completed') then
-      raise exception 'A confirmed week cannot be reopened.';
-    end if;
-    return new;
   end if;
 
-  if not public.is_week_scorer(old.id) then
+  if old.status = 'completed' then
+    raise exception 'A completed week cannot be reopened.';
+  end if;
+
+  if old.status = 'frozen' and new.status not in ('frozen', 'completed') then
+    raise exception 'A confirmed week cannot be reopened.';
+  end if;
+
+  -- Every status change must follow the weekly workflow. This applies to the
+  -- admin too: only the workflow RPCs may move a week forward.
+  v_status_changed := new.status <> old.status;
+
+  if v_status_changed
+     and not (
+       (old.status = 'poll_open' and new.status = 'captains_set')
+       or (old.status = 'captains_set' and new.status = 'poll_open')
+       or (old.status = 'captains_set' and new.status = 'frozen')
+       or (old.status = 'frozen' and new.status = 'completed')
+     ) then
+    raise exception 'Invalid week status transition: % to %.', old.status, new.status;
+  end if;
+
+  -- A workflow timestamp exists only while its own step is the current one.
+  if new.status = 'poll_open' then
+    v_timestamps_ok := new.captains_set_at is null
+                   and new.frozen_at is null
+                   and new.completed_at is null;
+  elsif new.status = 'captains_set' then
+    v_timestamps_ok := new.captains_set_at is not null
+                   and new.frozen_at is null
+                   and new.completed_at is null;
+  elsif new.status = 'frozen' then
+    v_timestamps_ok := new.captains_set_at is not null
+                   and new.frozen_at is not null
+                   and new.completed_at is null;
+  else
+    v_timestamps_ok := new.captains_set_at is not null
+                   and new.frozen_at is not null
+                   and new.completed_at is not null;
+  end if;
+
+  if not v_timestamps_ok then
+    raise exception 'The workflow timestamps do not match the week status.';
+  end if;
+
+  if new.frozen_at is not null and new.frozen_at < new.captains_set_at then
+    raise exception 'The workflow timestamps are out of order.';
+  end if;
+
+  if new.completed_at is not null and new.completed_at < new.frozen_at then
+    raise exception 'The workflow timestamps are out of order.';
+  end if;
+
+  -- Each timestamp is stamped by its own transition and can never be backdated
+  -- or set independently of the status it belongs to.
+  if new.captains_set_at is distinct from old.captains_set_at
+     and not (
+       (new.status = 'captains_set'
+        and new.captains_set_at is not null
+        and (old.captains_set_at is null
+          or new.captains_set_at >= old.captains_set_at))
+       or (old.status = 'captains_set' and new.status = 'poll_open'
+        and new.captains_set_at is null)
+     ) then
+    raise exception 'The captain assignment time is set by the captain workflow.';
+  end if;
+
+  if new.frozen_at is distinct from old.frozen_at
+     and not (old.status = 'captains_set' and new.status = 'frozen'
+        and new.frozen_at is not null) then
+    raise exception 'The confirmation time is set by the confirmation workflow.';
+  end if;
+
+  if new.completed_at is distinct from old.completed_at
+     and not (old.status = 'frozen' and new.status = 'completed'
+        and new.completed_at is not null) then
+    raise exception 'The completion time is set by the result workflow.';
+  end if;
+
+  v_admin := public.is_group_admin(old.group_id);
+
+  if not v_admin and not public.is_week_scorer(old.id) then
     raise exception 'Only the group admin can change this week.';
   end if;
 
-  if new.status not in (old.status, 'completed') then
+  if not v_admin and new.status not in (old.status, 'completed') then
     raise exception 'The scorer can only complete the week.';
   end if;
 
-  if new.poll_opened_at <> old.poll_opened_at
-     or new.captains_set_at is distinct from old.captains_set_at
-     or new.frozen_at is distinct from old.frozen_at then
-    raise exception 'The scorer cannot change the week setup.';
+  -- Completing the week requires the result save_match_result already stored.
+  if old.status = 'frozen' and new.status = 'completed' then
+    select * into v_match from public.matches m where m.week_id = old.id;
+
+    if v_match.id is null
+       or v_match.status <> 'completed'
+       or not public.match_has_result(v_match.result) then
+      raise exception 'Save the match result to complete this week.';
+    end if;
   end if;
 
   return new;
@@ -905,6 +1013,18 @@ begin
     if not public.is_group_admin(v_group) then
       raise exception 'Only the group admin can create the match.';
     end if;
+
+    -- A match row is always created empty by the captain/confirmation workflow.
+    if new.status <> 'scheduled'
+       or new.result is not null
+       or new.played_on is not null then
+      raise exception 'A match is created without a result.';
+    end if;
+
+    if v_status = 'completed' then
+      raise exception 'A completed week cannot take a new match.';
+    end if;
+
     return new;
   end if;
 
@@ -917,26 +1037,40 @@ begin
     if not public.is_week_scorer(old.week_id) then
       raise exception 'Only the assigned scorer or the admin can change this match.';
     end if;
+  end if;
 
-    if new.group_id <> old.group_id
-       or new.week_id <> old.week_id
-       or new.team_a_id <> old.team_a_id
-       or new.team_b_id <> old.team_b_id
-       or new.scorer_player_id is distinct from old.scorer_player_id then
-      raise exception 'The scorer cannot change the match setup.';
-    end if;
+  -- Confirmed teams and the match identity can never be reassigned, not even
+  -- by the admin, and not after the week is frozen.
+  if new.id <> old.id
+     or new.group_id <> old.group_id
+     or new.week_id <> old.week_id
+     or new.team_a_id <> old.team_a_id
+     or new.team_b_id <> old.team_b_id then
+    raise exception 'The confirmed teams cannot be changed.';
+  end if;
 
-    if old.status = 'completed' or v_status = 'completed' then
-      raise exception 'A completed match can no longer be changed.';
-    end if;
+  if new.status not in (old.status, 'completed') then
+    raise exception 'The match can only be completed.';
+  end if;
 
+  -- Completing a match needs a real result and confirmed teams; the week guard
+  -- in turn only accepts a completed week whose match already holds one.
+  if new.status = 'completed' then
     if v_status <> 'frozen' then
       raise exception 'The result can be saved once the teams are confirmed.';
     end if;
 
-    if new.status <> 'completed' then
-      raise exception 'The scorer can only complete the match.';
+    if not public.match_has_result(new.result) then
+      raise exception 'A match result is required to complete the match.';
     end if;
+  elsif new.result is distinct from old.result then
+    raise exception 'The result is saved when the match is completed.';
+  end if;
+
+  if new.played_on is distinct from old.played_on
+     and not (old.played_on is null and new.status = 'completed'
+        and new.played_on is not null) then
+    raise exception 'The play date is set when the result is saved.';
   end if;
 
   return new;
