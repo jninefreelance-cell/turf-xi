@@ -150,7 +150,7 @@ export default function Availability() {
                       <div className="grow">
                         <div className="list-name">{player?.name ?? 'Unknown player'}</div>
                         <div className="list-meta">
-                          Changed to OUT {row.flaggedAt ? `· ${new Date(row.flaggedAt).toLocaleString()}` : ''}
+                          Changed to OUT {row.updatedAt ? `· ${new Date(row.updatedAt).toLocaleString()}` : ''}
                         </div>
                       </div>
                       {isAdmin ? (
