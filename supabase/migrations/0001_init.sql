@@ -15,6 +15,11 @@
 --     the poll is closed.
 --   * Team membership re-validates group, IN vote and single-team rules on
 --     every write, and teams validate that their captain is in the week's group.
+--   * Captains can only be assigned once 10 active players are IN for the week,
+--     both captains must themselves be active members marked IN, and the whole
+--     assignment runs under a week-level advisory lock so it is all-or-nothing.
+--   * Confirmation refuses a team whose captain is not on its own sheet, and the
+--     equal-sides / minimum-five rules still ignore substitutes.
 --   * SECURITY DEFINER functions pin search_path; helper functions used by RLS
 --     are executable by authenticated only, trigger functions are executable by
 --     nobody, and workflow RPCs are revoked from anon and re-check the caller.
@@ -264,6 +269,19 @@ as $$
     (select status in ('poll_open', 'captains_set') from public.weeks where id = p_week),
     false
   );
+$$;
+
+-- Active players marked IN for a week. Used by the captain-assignment gate.
+create or replace function public.count_available_players(p_week uuid)
+returns int
+language sql stable security definer set search_path = public, pg_temp
+as $$
+  select count(*)
+  from public.availability a
+  join public.players p on p.id = a.player_id
+  where a.week_id = p_week
+    and a.status = 'in'
+    and p.active;
 $$;
 
 -- =================================================================== triggers
@@ -922,11 +940,30 @@ declare
   v_group uuid;
   v_status text;
   v_ids uuid[];
+  v_votes text[];
   v_team_a uuid;
   v_team_b uuid;
   v_name_a text;
   v_name_b text;
 begin
+  if auth.uid() is null then
+    raise exception 'Not signed in.';
+  end if;
+
+  select group_id, status into v_group, v_status from public.weeks where id = p_week_id;
+  if v_group is null then
+    raise exception 'Week not found.';
+  end if;
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only an admin can assign captains.';
+  end if;
+
+  -- Serialise captain assignment for this week. Two admins tapping at once can
+  -- no longer both rewrite the teams, and a concurrent freeze cannot slip in
+  -- between the checks below and the writes further down.
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text));
+
+  -- Re-read the week under the lock so every check below sees committed state.
   select group_id, status into v_group, v_status from public.weeks where id = p_week_id;
   if v_group is null then
     raise exception 'Week not found.';
@@ -944,6 +981,7 @@ begin
     raise exception 'Pick exactly two different captains.';
   end if;
 
+  -- Both captains must be active members of this group.
   if exists (
     select 1 from unnest(v_ids) as id
     where not exists (
@@ -954,6 +992,23 @@ begin
     raise exception 'Both captains must be active players in this group.';
   end if;
 
+  -- Both captains must also be IN for this week. A missing vote is treated as
+  -- OUT, so a captain who has not voted cannot be assigned.
+  select array_agg(coalesce(a.status, 'out')) into v_votes
+  from unnest(v_ids) as id
+  left join public.availability a on a.player_id = id and a.week_id = p_week_id;
+  if 'in' <> all (v_votes) then
+    raise exception 'Both captains must be marked IN for this week.';
+  end if;
+
+  -- Team selection unlocks at ten IN players, so captains cannot be assigned
+  -- before the poll can actually field two teams.
+  if public.count_available_players(p_week_id) < 10 then
+    raise exception 'Captain assignment opens once at least 10 players are IN for this week.';
+  end if;
+
+  -- Everything below is one all-or-nothing rewrite: if any statement raises,
+  -- the transaction rolls back, including these deletes.
   delete from public.matches where week_id = p_week_id;
   delete from public.teams where week_id = p_week_id;
 
@@ -1022,6 +1077,7 @@ declare
   v_teams int;
   v_a int;
   v_b int;
+  v_team record;
   v_team_a uuid;
   v_team_b uuid;
 begin
@@ -1056,6 +1112,23 @@ begin
     raise exception 'Every selected player must belong to this group.';
   end if;
 
+  -- Both captains must appear on their own team's sheet. A captain counts as
+  -- fielded even when the row is flagged as a substitute, so captain plus four
+  -- substitutes still satisfies the minimum checked below.
+  for v_team in
+    select t.id, t.name, t.captain_player_id
+    from public.teams t
+    where t.week_id = p_week_id
+  loop
+    if not exists (
+      select 1 from public.team_members tm
+      where tm.team_id = v_team.id and tm.player_id = v_team.captain_player_id
+    ) then
+      raise exception 'Captain % must be selected in their own team before confirming.', v_team.name;
+    end if;
+  end loop;
+
+  -- Fielded players only: substitutes never count towards the equal-sides rule.
   select count(*) into v_a from public.team_members where team_id = v_team_a and not is_substitute;
   select count(*) into v_b from public.team_members where team_id = v_team_b and not is_substitute;
 
@@ -1107,6 +1180,7 @@ revoke all on function public.is_week_captain(uuid) from public, anon;
 revoke all on function public.is_team_captain(uuid) from public, anon;
 revoke all on function public.is_week_scorer(uuid) from public, anon;
 revoke all on function public.week_is_editable(uuid) from public, anon;
+revoke all on function public.count_available_players(uuid) from public, anon;
 
 grant execute on function public.current_player_id() to authenticated;
 grant execute on function public.current_group_id() to authenticated;
@@ -1120,6 +1194,7 @@ grant execute on function public.is_week_captain(uuid) to authenticated;
 grant execute on function public.is_team_captain(uuid) to authenticated;
 grant execute on function public.is_week_scorer(uuid) to authenticated;
 grant execute on function public.week_is_editable(uuid) to authenticated;
+grant execute on function public.count_available_players(uuid) to authenticated;
 
 -- Trigger functions are only ever invoked by the table triggers.
 revoke all on function public.handle_new_user() from public, anon, authenticated;
