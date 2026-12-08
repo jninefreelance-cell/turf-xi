@@ -9,12 +9,16 @@
 --   * Week freeze is enforced three times: by RLS, by BEFORE triggers (which
 --     also cover SECURITY DEFINER RPCs, since those bypass RLS) and inside the
 --     workflow functions themselves.
---   * Week transitions (captains, reset, freeze, result) all take the same
---     advisory transaction lock:
+--   * Lock order. The only lock that serialises a week is the advisory
+--     transaction lock taken by the workflow RPCs as their very first lock:
 --         pg_advisory_xact_lock(hashtext('turfxi:week:' || <week>::text))
---     and re-read the week row after acquiring it. Availability and team writes
---     take the same lock, so a vote cannot slip in between the eligibility
---     check and the writes of a captain assignment.
+--     Before validating, each RPC then takes row locks in one canonical order —
+--     weeks, teams, team_members, availability, matches — so a client write to a
+--     single row either commits before the check or waits for it. BEFORE row
+--     triggers take no advisory lock at all: PostgreSQL locks the target row
+--     before the trigger runs, so a lock taken there is acquired after a row
+--     lock and inverts against the RPCs, which deadlocks. Triggers therefore
+--     validate the row they already hold plus committed state only.
 --   * Workflow RPCs are SECURITY DEFINER with a pinned search_path. They
 --     validate auth.uid(), re-check the caller's role and the group owner
 --     inside the function, and are revoked from public/anon.
@@ -578,8 +582,9 @@ before insert or update on public.teams
 for each row execute function public.guard_team_row();
 
 -- Team members: only IN players of the week's group, one team per player per
--- week, and no edits after the freeze. Takes the week lock so a concurrent
--- availability change cannot invalidate a selection mid-write.
+-- week, and no edits after the freeze. No advisory lock here: the target row is
+-- already locked when this BEFORE trigger runs, so taking the week gate would
+-- invert against the RPCs. The gate and its row locks are taken by the RPCs.
 create or replace function public.guard_team_member_write()
 returns trigger
 language plpgsql
@@ -611,8 +616,6 @@ begin
     end if;
     raise exception 'Team not found.';
   end if;
-
-  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
 
   select w.group_id, w.status into v_group, v_status
     from public.weeks w
@@ -686,7 +689,8 @@ for each row execute function public.guard_team_member_write();
 
 -- Availability: same-group player, editable week, unique per player/week, and
 -- the row cannot be moved to another week or player. A selected player who
--- switches away from IN is flagged for admin review.
+-- switches away from IN is flagged for admin review. No advisory lock here: the
+-- target row is already locked when this BEFORE trigger runs (see lock order).
 create or replace function public.guard_availability_write()
 returns trigger
 language plpgsql
@@ -711,8 +715,6 @@ begin
       raise exception 'Availability id cannot change.';
     end if;
   end if;
-
-  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || new.week_id::text));
 
   select w.group_id, w.status into v_group, v_status
     from public.weeks w
@@ -996,7 +998,6 @@ declare
   v_status_changed boolean;
   v_timestamps_ok boolean;
   v_reason text;
-  v_locked_status text;
 begin
   if tg_op = 'INSERT' then
     if new.status <> 'poll_open' then
@@ -1013,25 +1014,13 @@ begin
     return new;
   end if;
 
-  -- The workflow RPCs serialize on this per-week advisory lock. The guard takes
-  -- the identical key before it reads any mutable workflow state, so a direct
-  -- admin update cannot interleave with assign_captains(), clear_captains(),
-  -- freeze_week() or save_match_result(). Transaction-level advisory locks are
-  -- re-entrant, so an RPC that already holds the lock and then fires this guard
-  -- on its own status write simply re-acquires the same key.
-  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || old.id::text));
-
-  -- OLD is the statement's snapshot. Re-read the week now that the lock is held
-  -- and refuse to validate a row that another request already moved.
-  select w.status into v_locked_status from public.weeks w where w.id = old.id;
-
-  if v_locked_status is null then
-    raise exception 'Match week not found.';
-  end if;
-
-  if v_locked_status <> old.status then
-    raise exception 'This week changed while it was being updated. Reload and try again.';
-  end if;
+  -- No advisory lock here, by design. PostgreSQL locks the target row before a
+  -- BEFORE UPDATE/DELETE trigger runs, so a lock taken at this point is acquired
+  -- after a row lock; an RPC holding the week gate and waiting for this row
+  -- would deadlock against this statement waiting for that gate. The row lock
+  -- already held means OLD is the latest committed version and no concurrent
+  -- transaction can move it until this one ends, so every check below reads
+  -- stable state. Workflow serialisation lives in the RPCs.
 
   if tg_op = 'DELETE' then
     if old.status in ('frozen', 'completed') then
@@ -1883,6 +1872,21 @@ begin
     raise exception 'Pick exactly two different captains.';
   end if;
 
+  -- Canonical row lock order after the week gate: teams, then availability.
+  -- Client votes and team edits are single-row writes, so they either commit
+  -- before this point or wait here until the assignment finishes.
+  perform t.id
+     from public.teams t
+    where t.week_id = p_week_id
+    order by t.id
+      for update;
+
+  perform a.id
+     from public.availability a
+    where a.week_id = p_week_id
+    order by a.player_id
+      for update;
+
   -- Eligibility, all re-checked under the lock before anything is written.
   select count(*) into v_count
     from public.players p
@@ -1997,6 +2001,19 @@ begin
     raise exception 'Teams are already confirmed for this week.';
   end if;
 
+  -- Canonical row lock order after the week gate: teams, then matches.
+  perform t.id
+     from public.teams t
+    where t.week_id = p_week_id
+    order by t.id
+      for update;
+
+  perform m.id
+     from public.matches m
+    where m.week_id = p_week_id
+    order by m.id
+      for update;
+
   delete from public.matches where week_id = p_week_id;
 
   -- Only the pair being reset loses the captain role; an unrelated captain
@@ -2063,6 +2080,29 @@ begin
   if v_status <> 'captains_set' then
     raise exception 'Assign two captains before confirming teams.';
   end if;
+
+  -- Canonical row lock order after the week gate: teams, team_members, then
+  -- availability. A captain adding a player or a player voting OUT either
+  -- commits before this point (and is validated below) or waits until the
+  -- freeze commits, after which its own guard sees the frozen week and rejects.
+  perform t.id
+     from public.teams t
+    where t.week_id = p_week_id
+    order by t.id
+      for update;
+
+  perform tm.id
+     from public.team_members tm
+     join public.teams t on t.id = tm.team_id
+    where t.week_id = p_week_id
+    order by tm.team_id, tm.player_id
+      for update of tm;
+
+  perform a.id
+     from public.availability a
+    where a.week_id = p_week_id
+    order by a.player_id
+      for update;
 
   select count(*) into v_teams from public.teams t where t.week_id = p_week_id;
 
@@ -2195,6 +2235,21 @@ begin
   if v_week_status <> 'frozen' then
     raise exception 'Confirm the teams before saving the result.';
   end if;
+
+  -- Canonical row lock order after the week gate: matches, then availability,
+  -- so the flag clear at the end of this function cannot queue behind a vote
+  -- that is itself waiting for the gate.
+  perform m.id
+     from public.matches m
+    where m.week_id = v_match.week_id
+    order by m.id
+      for update;
+
+  perform a.id
+     from public.availability a
+    where a.week_id = v_match.week_id
+    order by a.player_id
+      for update;
 
   if p_result is null or jsonb_typeof(p_result) <> 'object' then
     raise exception 'A match result is required.';
