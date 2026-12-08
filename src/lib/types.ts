@@ -85,6 +85,8 @@ export interface Innings {
 }
 
 export interface MatchResult {
+  teamAId: string;
+  teamBId: string;
   teamA: Innings;
   teamB: Innings;
   winnerTeamId: string | 'tie';
