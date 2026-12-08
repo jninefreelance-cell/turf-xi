@@ -1,368 +1,642 @@
 import { describe, expect, it } from 'vitest';
-import migrationSql from '../../supabase/migrations/0001_init.sql?raw';
+import migration from '../../supabase/migrations/0001_init.sql?raw';
 
 /**
- * Static regression tests for supabase/migrations/0001_init.sql.
+ * Static regression suite for the database migration.
  *
- * These assert the security properties of the migration text itself, so a future
- * edit cannot silently reopen the holes that were fixed before the database is
- * provisioned. They do not connect to Postgres; runtime behaviour is verified
- * once a Supabase project is connected.
+ * The SQL is never executed here: these tests read the migration source and
+ * assert the security and workflow properties the app depends on. Runtime
+ * behaviour still has to be proven against a real Supabase database.
  */
-const sql = migrationSql;
-const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
-const flatSql = flat(sql);
+const sql: string = migration;
 
-function extract(pattern: RegExp, label: string): string {
-  const match = sql.match(pattern);
-  if (!match) throw new Error(`Could not find ${label} in the migration`);
-  return flat(match[0]);
+const LOCK = "hashtext('turfxi:week:' || ";
+
+function indexOfOrFail(haystack: string, needle: string): number {
+  const at = haystack.indexOf(needle);
+  if (at < 0) throw new Error(`Expected to find: ${needle}`);
+  return at;
 }
 
-const policy = (table: string, name: string) =>
-  extract(new RegExp(`create policy ${name} on public\\.${table}[\\s\\S]*?;`, 'i'), `policy ${name} on ${table}`);
+/** Body of `create or replace function public.<name>(...)` up to its `$$;`. */
+function fn(name: string): string {
+  const marker = `create or replace function public.${name}(`;
+  const start = indexOfOrFail(sql, marker);
+  const end = indexOfOrFail(sql.slice(start), '\n$$;');
+  return sql.slice(start, start + end);
+}
 
-const fn = (name: string) =>
-  extract(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\$\\$;`, 'i'), `function ${name}`);
+/** A single `create policy` block (blocks are separated by a blank line). */
+function policy(name: string): string {
+  const marker = `create policy ${name} on public.`;
+  const start = indexOfOrFail(sql, marker);
+  const rest = sql.slice(start);
+  const end = rest.indexOf('\n\n');
+  return end < 0 ? rest : rest.slice(0, end);
+}
 
-const trigger = (name: string) =>
-  extract(new RegExp(`create trigger ${name}[\\s\\S]*?;`, 'i'), `trigger ${name}`);
+/** A `create table if not exists public.<name>` block. */
+function table(name: string): string {
+  const marker = `create table if not exists public.${name} (`;
+  const start = indexOfOrFail(sql, marker);
+  const end = indexOfOrFail(sql.slice(start), '\n);');
+  return sql.slice(start, start + end);
+}
 
-const WEEK_EDITABLE = 'public.week_is_editable';
+const WORKFLOW_FUNCTIONS = [
+  'assign_captains',
+  'clear_captains',
+  'freeze_week',
+  'save_match_result',
+] as const;
 
-describe('team membership is immutable once a week is frozen or completed', () => {
-  it('guards every write verb, not just insert and update', () => {
-    expect(trigger('team_members_guard_write')).toContain(
-      'before insert or update or delete on public.team_members',
-    );
-  });
+const GUARD_TRIGGERS = [
+  'guard_profile_write',
+  'guard_player_update',
+  'guard_player_delete',
+  'guard_team_row',
+  'guard_team_member_write',
+  'guard_availability_write',
+  'guard_week_update',
+  'guard_match_write',
+  'guard_group_delete',
+  'guard_invitation_write',
+  'handle_new_user',
+] as const;
 
-  it('rejects frozen and completed weeks inside the trigger', () => {
-    const guard = fn('guard_team_member_write');
-    expect(guard).toContain("v_status in ('frozen', 'completed')");
-    expect(guard).toContain('Teams are confirmed and locked for this week.');
-  });
+const APP_TABLES = [
+  'profiles',
+  'groups',
+  'players',
+  'invitations',
+  'weeks',
+  'availability',
+  'teams',
+  'team_members',
+  'matches',
+] as const;
 
-  it('checks the week status before the delete path can return', () => {
-    const guard = fn('guard_team_member_write');
-    const lockCheck = guard.indexOf("v_status in ('frozen', 'completed')");
-    const deleteReturn = guard.indexOf("if tg_op = 'DELETE' then return old;");
-    expect(lockCheck).toBeGreaterThan(-1);
-    expect(deleteReturn).toBeGreaterThan(-1);
-    expect(lockCheck).toBeLessThan(deleteReturn);
-  });
-
-  it('requires an editable week in the insert, update and delete policies', () => {
-    for (const name of ['team_members_insert', 'team_members_update', 'team_members_delete']) {
-      expect(policy('team_members', name), name).toContain(`${WEEK_EDITABLE}(public.team_week_id(team_id))`);
+describe('schema integrity', () => {
+  it('creates every table the app adapter reads', () => {
+    for (const name of APP_TABLES) {
+      expect(table(name)).toContain(`create table if not exists public.${name} (`);
     }
-  });
-
-  it('still lets captains select players while the week is open', () => {
-    expect(policy('team_members', 'team_members_insert')).toContain('public.is_team_captain(team_id)');
-    expect(policy('team_members', 'team_members_delete')).toContain('public.is_team_captain(team_id)');
-    expect(policy('team_members', 'team_members_update')).toContain('public.is_team_captain(team_id)');
-  });
-});
-
-describe('availability updates are pinned to one open week and player', () => {
-  it('applies the editability and ownership checks to both USING and WITH CHECK', () => {
-    const body = policy('availability', 'availability_update');
-    const parts = body.split('with check');
-    expect(parts).toHaveLength(2);
-    expect(parts[0]).toContain(`${WEEK_EDITABLE}(week_id)`);
-    expect(parts[1]).toContain(`${WEEK_EDITABLE}(week_id)`);
-    expect(parts[1]).toContain('player_id = public.current_player_id()');
-    expect(parts[1]).toContain('public.is_group_member(public.week_group_id(week_id))');
-  });
-
-  it('refuses to move a vote to another week or another player', () => {
-    const guard = fn('guard_availability_write');
-    expect(guard).toContain('new.week_id is distinct from old.week_id');
-    expect(guard).toContain('new.player_id is distinct from old.player_id');
-    expect(guard).toContain('A vote cannot be moved to another week or player.');
-  });
-
-  it('refuses votes on a closed poll and across groups', () => {
-    const guard = fn('guard_availability_write');
-    expect(guard).toContain(`${WEEK_EDITABLE}(new.week_id)`);
-    expect(guard).toContain('Availability is frozen for this week.');
-    expect(guard).toContain('v_player_group <> v_group');
-    expect(guard).toContain("Players can only vote in their own group''s week.");
-  });
-
-  it('keeps the insert policy restricted to the caller or an admin', () => {
-    const body = policy('availability', 'availability_write');
-    expect(body).toContain(`${WEEK_EDITABLE}(week_id)`);
-    expect(body).toContain('player_id = public.current_player_id()');
-    expect(body).toContain('public.is_group_admin(public.week_group_id(week_id))');
-  });
-});
-
-describe('selection always validates group membership', () => {
-  it('requires the selected player to belong to the week group', () => {
-    const guard = fn('guard_team_member_write');
-    expect(guard).toContain('where p.id = v_player and p.group_id = v_group');
-    expect(guard).toContain('Only players from this group can be selected.');
-  });
-
-  it('requires an IN vote and one team per player', () => {
-    const guard = fn('guard_team_member_write');
-    expect(guard).toContain("v_vote is distinct from 'in'");
-    expect(guard).toContain('Only players marked IN can be selected.');
-    expect(guard).toContain('That player is already in the other team.');
-    expect(guard).toContain('Remove the player and select again instead of moving the record.');
-  });
-
-  it('checks the captain belongs to the week group', () => {
-    const guard = fn('guard_team_row');
-    expect(guard).toContain('v_captain_group <> v_week_group');
-    expect(guard).toContain('The captain must be a player in this group.');
-    expect(guard).toContain('A team cannot be moved to another week or captain.');
-  });
-
-  it('checks group, team-week and scorer integrity on matches', () => {
-    const guard = fn('guard_match_write');
-    expect(guard).toContain('new.group_id <> v_week_group');
-    expect(guard).toContain('v_team_a_week is distinct from new.week_id');
-    expect(guard).toContain('The scorer must be a player in this group.');
-  });
-
-  it('re-checks membership in the confirm-teams RPC', () => {
-    expect(fn('freeze_week')).toContain('p.group_id <> v_group');
-    expect(fn('freeze_week')).toContain('Every selected player must belong to this group.');
-  });
-});
-
-const TEN_IN_GATE = 'public.count_available_players(p_week_id) < 10';
-
-describe('assign_captains requires a full IN poll and IN captains', () => {
-  it('counts active IN players for the week and refuses fewer than ten', () => {
-    const helper = fn('count_available_players');
-    expect(helper).toContain("a.status = 'in'");
-    expect(helper).toContain('p.active');
-    expect(helper).toContain('a.week_id = p_week');
-
-    const assign = fn('assign_captains');
-    expect(assign).toContain(`if ${TEN_IN_GATE} then`);
-    expect(assign).toContain('Captain assignment opens once at least 10 players are IN for this week.');
-    // The gate must be evaluated before anything is destroyed.
-    expect(assign.indexOf(TEN_IN_GATE)).toBeGreaterThan(-1);
-    expect(assign.indexOf(TEN_IN_GATE)).toBeLessThan(assign.indexOf('delete from public.matches'));
-  });
-
-  it('requires both captains to be active, in this group, and marked IN', () => {
-    const assign = fn('assign_captains');
-    expect(assign).toContain('players.group_id = v_group and players.active');
-    expect(assign).toContain('Both captains must be active players in this group.');
-
-    // A captain without a vote row must not pass: the left join defaults to OUT.
-    expect(assign).toContain("select array_agg(coalesce(a.status, 'out')) into v_votes");
-    expect(assign).toContain('left join public.availability a on a.player_id = id and a.week_id = p_week_id');
-    expect(assign).toContain("if 'in' <> all (v_votes) then");
-    expect(assign).toContain('Both captains must be marked IN for this week.');
-    expect(assign.indexOf("'in' <> all (v_votes)")).toBeLessThan(
-      assign.indexOf('delete from public.matches'),
-    );
-  });
-
-  it('stays atomic: one advisory lock, caller checked, status re-read under it', () => {
-    const assign = fn('assign_captains');
-    expect(assign).toContain("perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text))");
-    expect(assign.match(/pg_advisory_xact_lock/g)).toHaveLength(1);
-    expect(assign).toContain("if auth.uid() is null then raise exception 'Not signed in.';");
-
-    const lock = assign.indexOf('pg_advisory_xact_lock');
-    expect(assign.indexOf('Only an admin can assign captains.')).toBeLessThan(lock);
-    // The editable-status check runs after the lock is taken, on committed state.
-    expect(lock).toBeLessThan(assign.indexOf("v_status not in ('poll_open', 'captains_set')"));
-
-    // Still exactly one rewrite of teams and one match row, inside the same call.
-    expect(assign.match(/delete from public.teams where week_id = p_week_id/g)).toHaveLength(1);
-    expect(assign).toContain("set status = 'captains_set', captains_set_at = now()");
-    expect(assign).toContain("values (v_group, p_week_id, v_team_a, v_team_b, 'scheduled')");
-  });
-});
-
-describe('freeze_week verifies captains and keeps team sizes intact', () => {
-  it('requires each captain to be selected in their own team', () => {
-    const freeze = fn('freeze_week');
-    expect(freeze).toContain('tm.team_id = v_team.id and tm.player_id = v_team.captain_player_id');
-    expect(freeze).toContain('must be selected in their own team before confirming');
-    // The captain check must run before the week is frozen.
-    expect(freeze.indexOf('v_team.captain_player_id')).toBeGreaterThan(-1);
-    expect(freeze.indexOf('v_team.captain_player_id')).toBeLessThan(
-      freeze.indexOf("set status = 'frozen', frozen_at = now()"),
-    );
-  });
-
-  it('keeps equal fielded sides of at least five and leaves substitutes out', () => {
-    const freeze = fn('freeze_week');
-    expect(freeze).toContain('and not is_substitute');
-    expect(freeze).toContain('v_a < 5 or v_b < 5');
-    expect(freeze).toContain('v_a <> v_b');
-    expect(freeze).toContain('v_teams <> 2');
-    expect(freeze).toContain('on conflict (week_id) do nothing');
-  });
-});
-
-describe('policies, definer functions and RPC grants are locked down', () => {
-  it('never ships an always-true policy', () => {
-    expect(flatSql).not.toMatch(/using \(\s*true\s*\)/i);
-    expect(flatSql).not.toMatch(/with check \(\s*true\s*\)/i);
-  });
-
-  it('drops every policy it creates and targets authenticated only', () => {
-    const statements = sql.match(/create policy[\s\S]*?;/g) ?? [];
-    expect(statements.length).toBeGreaterThan(25);
-
-    for (const statement of statements) {
-      const head = statement.match(/create policy (\w+) on public\.(\w+)/);
-      expect(head, flat(statement).slice(0, 80)).not.toBeNull();
-      const [, name, table] = head as RegExpMatchArray;
-      // Idempotent re-runs: every created policy has a matching drop first.
-      expect(flatSql).toContain(`drop policy if exists ${name} on public.${table}`);
-      expect(flat(statement)).toContain('to authenticated');
-    }
-  });
-
-  it('pins search_path on every SECURITY DEFINER function', () => {
-    const marker = 'security definer';
-    let index = flatSql.indexOf(marker);
-    let count = 0;
-    while (index !== -1) {
-      count += 1;
-      const window = flatSql.slice(index, index + 160);
-      expect(window, `definer function near: ${window.slice(0, 90)}`).toContain('set search_path');
-      index = flatSql.indexOf(marker, index + marker.length);
-    }
-    expect(count).toBeGreaterThanOrEqual(26);
-  });
-
-  it('grants workflow RPCs to authenticated and revokes anon/public', () => {
-    const rpcs = [
-      'create_group(text)',
-      'create_invitation(text)',
-      'join_group(text)',
-      'add_guest_player(text)',
-      'assign_captains(uuid, uuid[])',
-      'clear_captains(uuid)',
-      'freeze_week(uuid)',
-    ];
-    for (const signature of rpcs) {
-      expect(flatSql).toContain(`revoke all on function public.${signature} from public, anon`);
-      expect(flatSql).toContain(`grant execute on function public.${signature} to authenticated`);
-    }
-    expect(flatSql).not.toMatch(/grant execute[^;]*to anon/);
-    expect(flatSql).not.toMatch(/grant execute[^;]*to public/);
-  });
-
-  it('keeps RLS helpers off anon and trigger functions off every role', () => {
-    for (const helper of [
-      'current_player_id()',
-      'current_group_id()',
-      'is_group_member(uuid)',
-      'is_group_admin(uuid)',
-      'week_group_id(uuid)',
-      'team_group_id(uuid)',
-      'is_team_captain(uuid)',
-      'week_is_editable(uuid)',
-      'count_available_players(uuid)',
-    ]) {
-      expect(flatSql).toContain(`revoke all on function public.${helper} from public, anon`);
-      expect(flatSql).toContain(`grant execute on function public.${helper} to authenticated`);
-    }
-
-    for (const triggerFn of [
-      'handle_new_user()',
-      'guard_player_update()',
-      'guard_team_row()',
-      'guard_team_member_write()',
-      'guard_availability_write()',
-      'guard_week_update()',
-      'guard_match_write()',
-    ]) {
-      expect(flatSql).toContain(
-        `revoke all on function public.${triggerFn} from public, anon, authenticated`,
-      );
-    }
-  });
-
-  it('revokes anonymous table access and drops the old validator', () => {
-    expect(flatSql).toContain('revoke all on all tables in schema public from anon');
-    expect(flatSql).toContain('drop function if exists public.validate_team_member()');
-    expect(sql).not.toMatch(/create or replace function public\.validate_team_member/);
   });
 
   it('enables row level security on every application table', () => {
-    for (const table of [
-      'profiles',
-      'groups',
-      'players',
-      'invitations',
-      'weeks',
-      'availability',
-      'teams',
-      'team_members',
-      'matches',
-    ]) {
-      expect(flatSql).toContain(`alter table public.${table} enable row level security`);
+    for (const name of APP_TABLES) {
+      expect(sql).toContain(`alter table public.${name} enable row level security;`);
     }
   });
 
-  it('restricts week mutation to admins, plus scorer completion only', () => {
-    const guard = fn('guard_week_update');
-    expect(guard).toContain('A week cannot be moved to another group.');
-    expect(guard).toContain('A week cannot be moved to another start date.');
-    expect(guard).toContain("new.status not in ('completed', old.status)");
-    expect(policy('weeks', 'weeks_update')).toContain('public.is_week_scorer(id)');
+  it('keeps one availability row per player and week', () => {
+    expect(table('availability')).toContain('unique (week_id, player_id)');
+  });
+
+  it('restricts availability values to in, out and maybe', () => {
+    expect(table('availability')).toContain("check (status in ('in', 'out', 'maybe'))");
+  });
+
+  it('allows a single membership per user and one group per user', () => {
+    expect(sql).toContain('create unique index if not exists players_group_user_idx');
+    expect(sql).toContain('create unique index if not exists players_one_group_per_user_idx');
+    expect(sql).toContain('on public.players (user_id)\n  where user_id is not null;');
+  });
+
+  it('allows one match per week so confirmation cannot duplicate it', () => {
+    expect(table('matches')).toContain('unique (week_id)');
+  });
+
+  it('requires two different teams on a match', () => {
+    expect(table('matches')).toContain('check (team_a_id <> team_b_id)');
+  });
+
+  it('restricts roles and week status to the known values', () => {
+    expect(table('players')).toContain("check (role in ('admin', 'captain', 'player', 'scorer'))");
+    expect(table('weeks')).toContain(
+      "check (status in ('poll_open', 'captains_set', 'frozen', 'completed'))",
+    );
+  });
+
+  it('never lets an invitation grant admin', () => {
+    expect(table('invitations')).toContain("check (role in ('captain', 'player', 'scorer'))");
+  });
+
+  it('keeps history: match teams are not cascade-deleted', () => {
+    expect(table('matches')).toContain(
+      'team_a_id uuid not null references public.teams (id),\n  team_b_id uuid not null references public.teams (id),',
+    );
+    expect(table('matches')).not.toContain('references public.teams (id) on delete');
+  });
+
+  it('indexes the columns the adapter filters on', () => {
+    for (const index of [
+      'players_group_idx',
+      'players_user_idx',
+      'invitations_group_idx',
+      'weeks_group_idx',
+      'availability_week_idx',
+      'availability_player_idx',
+      'teams_week_idx',
+      'team_members_team_idx',
+      'team_members_player_idx',
+      'matches_group_idx',
+      'matches_week_idx',
+    ]) {
+      expect(sql).toContain(`create index if not exists ${index}`);
+    }
   });
 });
 
-describe('existing TURF XI workflow is preserved', () => {
-  it('only poll_open and captains_set weeks are editable', () => {
-    expect(fn('week_is_editable')).toContain("status in ('poll_open', 'captains_set')");
+describe('privilege hardening', () => {
+  it('revokes all table access from anon', () => {
+    expect(sql).toContain('revoke all on all tables in schema public from anon;');
+    expect(sql).toContain('revoke all on all sequences in schema public from anon;');
   });
 
-  it('admin still opens polls and assigns exactly two captains', () => {
-    expect(policy('weeks', 'weeks_insert')).toContain('public.is_group_admin(group_id)');
-    const assign = fn('assign_captains');
-    expect(assign).toContain('array_length(v_ids, 1) <> 2');
-    expect(assign).toContain(TEN_IN_GATE);
-    expect(assign).toContain("set status = 'captains_set', captains_set_at = now()");
-    expect(assign).toContain("values (v_group, p_week_id, v_team_a, v_team_b, 'scheduled')");
+  it('resets and re-grants only the verbs the app uses for authenticated', () => {
+    expect(sql).toContain('revoke all on all tables in schema public from authenticated;');
+    expect(sql).toContain('grant select, insert, update on public.profiles to authenticated;');
+    expect(sql).toContain('grant select, insert, delete on public.invitations to authenticated;');
+    expect(sql).toContain('grant select, insert, update on public.availability to authenticated;');
+    // Invitations are never updatable, matches are never inserted by the app.
+    expect(sql).not.toContain('grant select, insert, update, delete on public.invitations');
   });
 
-  it('confirming a week still enforces equal sides of at least five', () => {
-    const freeze = fn('freeze_week');
-    expect(freeze).toContain("set status = 'frozen', frozen_at = now()");
-    expect(freeze).toContain('v_a < 5 or v_b < 5');
-    expect(freeze).toContain('v_a <> v_b');
-    expect(freeze).toContain('v_teams <> 2');
-    expect(freeze).toContain('tm.player_id = v_team.captain_player_id');
+  it('keeps every workflow RPC away from public and anon', () => {
+    for (const name of WORKFLOW_FUNCTIONS) {
+      expect(sql).toContain(`revoke all on function public.${name}`);
+    }
+    expect(sql).toContain('revoke all on function public.assign_captains(uuid, uuid[]) from public, anon;');
+    expect(sql).toContain('revoke all on function public.clear_captains(uuid) from public, anon;');
+    expect(sql).toContain('revoke all on function public.freeze_week(uuid) from public, anon;');
+    expect(sql).toContain(
+      'revoke all on function public.save_match_result(uuid, jsonb) from public, anon;',
+    );
   });
 
-  it('captains and admins keep team editing before confirmation', () => {
-    expect(policy('teams', 'teams_insert')).toContain('public.is_group_admin(public.week_group_id(week_id))');
-    expect(policy('teams', 'teams_update')).toContain('public.is_team_captain(id)');
-    expect(policy('teams', 'teams_delete')).toContain('public.is_team_captain(id)');
+  it('revokes helper and trigger functions from anonymous callers', () => {
+    expect(sql).toContain(
+      'revoke all on function public.count_available_players(uuid) from public, anon;',
+    );
+    expect(sql).toContain('grant execute on function public.count_available_players(uuid) to authenticated;');
+    for (const name of GUARD_TRIGGERS) {
+      expect(sql).toContain(`revoke all on function public.${name}() from public, anon, authenticated;`);
+    }
   });
 
-  it('the scorer can still save a result', () => {
-    expect(policy('matches', 'matches_update')).toContain('public.is_week_scorer(week_id)');
-    expect(fn('guard_match_write')).toContain('Only an admin can change the match setup.');
+  it('pins search_path on every security definer function', () => {
+    const definers = sql.match(/security definer/g) ?? [];
+    const pinned = sql.match(/security definer\nset search_path = public, pg_temp/g) ?? [];
+    expect(definers.length).toBeGreaterThan(20);
+    expect(pinned.length).toBe(definers.length);
+  });
+});
+
+describe('week workflow lock ordering', () => {
+  it('uses the identical advisory lock expression in every week function', () => {
+    expect(sql).not.toContain("hashtext('turfxi:week:' || p_week_id::text));\n\n  select w.group_id, w.status into v_group, v_status\n    from public.weeks w\n   where w.id = p_week_id;\n\n  if v_group is null then\n    raise exception 'Match week not found.';\n  end if;\n\n  if not public.is_group_admin");
+    for (const name of ['assign_captains', 'clear_captains', 'freeze_week']) {
+      const body = fn(name);
+      expect(body).toContain(`${LOCK}p_week_id::text));`);
+    }
+    expect(fn('save_match_result')).toContain(`${LOCK}v_match.week_id::text));`);
+    // No second, different week lock expression anywhere.
+    const locks = sql.match(/hashtext\('turfxi:[a-z]+:'/g) ?? [];
+    expect(new Set(locks)).toEqual(new Set(["hashtext('turfxi:week:'", "hashtext('turfxi:invite:'"]));
   });
 
-  it('joining, invitations and guest players remain admin/authenticated only', () => {
-    expect(fn('create_invitation')).toContain("p_role not in ('captain', 'player', 'scorer')");
+  it('acquires the lock before reading mutable week status and re-reads after', () => {
+    for (const name of ['assign_captains', 'clear_captains', 'freeze_week']) {
+      const body = fn(name);
+      const lock = indexOfOrFail(body, LOCK);
+      const read = indexOfOrFail(body, 'select w.group_id, w.status into v_group, v_status');
+      const statusCheck = indexOfOrFail(body, 'if v_status');
+      expect(lock).toBeLessThan(read);
+      expect(read).toBeLessThan(statusCheck);
+      // Group ownership is re-checked inside the function, under the lock.
+      expect(body).toContain('if not public.is_group_admin(v_group) then');
+      expect(body).toContain('if v_uid is null then');
+    }
+  });
+
+  it('re-reads the match and week after taking the lock in save_match_result', () => {
+    const body = fn('save_match_result');
+    const lock = indexOfOrFail(body, LOCK);
+    const reread = indexOfOrFail(body, 'join public.weeks w on w.id = m.week_id');
+    expect(lock).toBeLessThan(reread);
+    expect(body).toContain('if v_uid is null then');
+    expect(body).toContain('Only the assigned scorer or the admin can save this result.');
+  });
+
+  it('serialises availability and team writes on the same week lock', () => {
+    expect(fn('guard_availability_write')).toContain(`${LOCK}new.week_id::text));`);
+    expect(fn('guard_team_member_write')).toContain(`${LOCK}v_week::text));`);
+  });
+});
+
+describe('captain assignment', () => {
+  it('requires exactly two distinct captains', () => {
+    const body = fn('assign_captains');
+    expect(body).toContain('array_agg(distinct captain_id order by captain_id)');
+    expect(body).toContain('if coalesce(array_length(v_ids, 1), 0) <> 2 then');
+  });
+
+  it('requires both captains to be active members of the week group', () => {
+    const body = fn('assign_captains');
+    expect(body).toContain('and p.group_id = v_group');
+    expect(body).toContain('and p.active;');
+    expect(body).toContain('Both captains must be active players in this group.');
+  });
+
+  it('treats a missing availability row as OUT and requires both IN', () => {
+    const body = fn('assign_captains');
+    expect(body).toContain("array_agg(coalesce(a.status, 'out'))");
+    expect(body).toContain('left join public.availability a');
+    expect(body).toContain("if v_votes is null or 'in' <> all (v_votes) then");
+  });
+
+  it('enforces the 10-IN gate', () => {
+    expect(fn('assign_captains')).toContain('if public.count_available_players(p_week_id) < 10 then');
+    const helper = fn('count_available_players');
+    expect(helper).toContain("a.status = 'in'");
+    expect(helper).toContain('p.active');
+    expect(helper).toContain('p.group_id = w.group_id');
+  });
+
+  it('runs every eligibility check before the destructive writes', () => {
+    const body = fn('assign_captains');
+    const gate = indexOfOrFail(body, 'count_available_players(p_week_id) < 10');
+    const voteGate = indexOfOrFail(body, "'in' <> all (v_votes)");
+    const deleteMatches = indexOfOrFail(body, 'delete from public.matches where week_id = p_week_id;');
+    const deleteTeams = indexOfOrFail(body, 'delete from public.teams where week_id = p_week_id;');
+    expect(gate).toBeLessThan(deleteMatches);
+    expect(voteGate).toBeLessThan(deleteMatches);
+    expect(deleteMatches).toBeLessThan(deleteTeams);
+    expect(body).toContain("set status = 'captains_set', captains_set_at = now()");
+  });
+
+  it('never leaves a week assigned without its match', () => {
+    const body = fn('assign_captains');
+    expect(body).toContain('on conflict (week_id) do nothing;');
+    expect(body.indexOf('insert into public.matches')).toBeLessThan(
+      body.indexOf("set status = 'captains_set'"),
+    );
+  });
+});
+
+describe('availability rules', () => {
+  it('lets a player edit only their own vote, admins the whole group', () => {
+    const block = policy('availability_update');
+    expect(block).toContain('player_id = public.current_player_id() or public.is_group_admin');
+    expect(block).toContain('for update to authenticated');
+    expect(block).toContain('with check');
+    expect(block.match(/with check/g)).toHaveLength(1);
+    expect(block).toContain('public.week_is_editable(week_id)');
+  });
+
+  it('blocks writes after the week is frozen, in RLS and in the trigger', () => {
+    expect(policy('availability_write')).toContain('public.week_is_editable(week_id)');
+    const body = fn('guard_availability_write');
+    expect(body).toContain("if v_status not in ('poll_open', 'captains_set') then");
+    expect(body).toContain('Availability is frozen for this week.');
+  });
+
+  it('allows only a flag clear after the freeze', () => {
+    const body = fn('guard_availability_write');
+    const freezeBranch = body.slice(
+      indexOfOrFail(body, "if v_status not in ('poll_open', 'captains_set') then"),
+    );
+    expect(freezeBranch).toContain('and old.flagged');
+    expect(freezeBranch).toContain('and not new.flagged');
+    expect(freezeBranch).toContain('new.status = old.status');
+    expect(freezeBranch).toContain('public.is_week_scorer(new.week_id)');
+    expect(freezeBranch).toContain('return new;');
+  });
+
+  it('cannot be reassigned to another week, player or id', () => {
+    const body = fn('guard_availability_write');
+    expect(body).toContain('Availability cannot be moved to another week.');
+    expect(body).toContain('Availability cannot be reassigned to another player.');
+    expect(body).toContain('Availability id cannot change.');
+  });
+
+  it('rejects cross-group players and inactive voters', () => {
+    const body = fn('guard_availability_write');
+    expect(body).toContain('if v_player_group is null or v_player_group <> v_group then');
+    expect(body).toContain('Only active players can vote.');
+  });
+
+  it('flags a selected player who switches away from IN', () => {
+    const body = fn('guard_availability_write');
+    expect(body).toContain('join public.teams t on t.id = tm.team_id');
+    expect(body).toContain('if new.status <> \'in\' and v_selected then');
+    expect(body).toContain('new.flagged := true;');
+  });
+});
+
+describe('team selection', () => {
+  it('accepts only IN players of the week group', () => {
+    const body = fn('guard_team_member_write');
+    expect(body).toContain("if coalesce(v_vote, 'out') <> 'in' then");
+    expect(body).toContain('Only players marked IN can be selected.');
+    expect(body).toContain('The player must belong to this group.');
+    expect(body).toContain('Inactive players cannot be selected.');
+  });
+
+  it('keeps a player out of both teams', () => {
+    expect(fn('guard_team_member_write')).toContain('tm.team_id <> new.team_id');
+    expect(fn('guard_team_member_write')).toContain('already in the other team');
+  });
+
+  it('lets only the admin or that team captain edit the team', () => {
+    const body = fn('guard_team_member_write');
+    expect(body).toContain('public.is_group_admin(v_group)');
+    expect(body).toContain('public.is_team_captain(v_team)');
+    expect(policy('team_members_insert')).toContain('public.is_team_captain(team_id)');
+    expect(policy('teams_update')).toContain('public.is_team_captain(id)');
+  });
+
+  it('blocks team edits after the freeze for insert, update and delete', () => {
+    const trigger = sql.slice(indexOfOrFail(sql, 'drop trigger if exists team_members_guard_write'));
+    expect(trigger).toContain('before insert or update or delete on public.team_members');
+    const body = fn('guard_team_member_write');
+    expect(body).toContain("if v_status not in ('poll_open', 'captains_set') then");
+    expect(body).toContain('Teams are confirmed and locked for this week.');
+    expect(body).toContain("if tg_op = 'DELETE' then");
+  });
+
+  it('cannot move a membership to another team or player', () => {
+    const body = fn('guard_team_member_write');
+    expect(body).toContain('A player cannot be moved to another team.');
+    expect(body).toContain('A team member cannot be swapped for another player.');
+  });
+
+  it('keeps substitutes as a supported flag that is never counted as fielded', () => {
+    expect(table('team_members')).toContain('is_substitute boolean not null default false');
+    expect(fn('freeze_week')).toContain('and not tm.is_substitute');
+  });
+});
+
+describe('confirmation and freezing', () => {
+  it('requires two teams, captains in their own team, five fielded and equal sizes', () => {
+    const body = fn('freeze_week');
+    expect(body).toContain('if v_teams <> 2 then');
+    expect(body).toContain('tm.player_id = v_team.captain_player_id');
+    expect(body).toContain('must be selected in their own team before confirming');
+    expect(body).toContain('if v_a < 5 or v_b < 5 then');
+    expect(body).toContain('if v_a <> v_b then');
+    expect(body.indexOf('captain_player_id') < body.indexOf('if v_a < 5 or v_b < 5')).toBe(true);
+  });
+
+  it('freezes atomically and is idempotent on repeat calls', () => {
+    const body = fn('freeze_week');
+    expect(body).toContain("if v_status = 'frozen' then\n    return;\n  end if;");
+    expect(body).toContain("set status = 'frozen', frozen_at = now()");
+    expect(body).toContain("and w.status = 'captains_set';");
+    expect(body).toContain('on conflict (week_id) do nothing;');
+  });
+
+  it('does not create a second match when confirming again', () => {
+    const body = fn('freeze_week');
+    const insert = indexOfOrFail(body, 'insert into public.matches');
+    expect(body.slice(insert)).toContain('on conflict (week_id) do nothing;');
+  });
+});
+
+describe('match and scoring permissions', () => {
+  it('requires two teams from the same week and group', () => {
+    const body = fn('guard_match_write');
+    expect(body).toContain('if new.group_id <> v_group then');
+    expect(body).toContain('Both teams must belong to this match week.');
+    expect(body).toContain('A match needs two different teams.');
+  });
+
+  it('requires the scorer to belong to the group', () => {
+    expect(fn('guard_match_write')).toContain('The scorer must be a player in this group.');
+  });
+
+  it('lets only the assigned scorer or admin save a result', () => {
+    const body = fn('save_match_result');
+    expect(body).toContain('Only the assigned scorer or the admin can save this result.');
+    expect(body).toContain('p.id = v_match.scorer_player_id and p.user_id = v_uid');
+    expect(policy('matches_update')).toContain('public.is_week_scorer(week_id)');
+  });
+
+  it('stops the scorer changing group, week, teams or scorer', () => {
+    const body = fn('guard_match_write');
+    expect(body).toContain('The scorer cannot change the match setup.');
+    expect(body).toContain('or new.scorer_player_id is distinct from old.scorer_player_id');
+    expect(body).toContain('The result can be saved once the teams are confirmed.');
+  });
+
+  it('completes the week together with the result and keeps history immutable', () => {
+    const body = fn('save_match_result');
+    expect(body).toContain('if p_result is null or jsonb_typeof(p_result) <> \'object\' then');
+    expect(body).toContain('The result does not match the confirmed teams.');
+    expect(body).toContain("set status = 'completed', completed_at = now()");
+    expect(body).toContain("if v_match.status = 'completed' or v_week_status = 'completed' then");
+    // The old app flow updated the week row directly; it must stay allowed.
+    expect(policy('weeks_update')).toContain('public.is_week_scorer(id)');
+  });
+});
+
+describe('week status transitions', () => {
+  it('starts every new week as an open poll created by the admin', () => {
+    const body = fn('guard_week_update');
+    expect(body).toContain("if new.status <> 'poll_open' then");
+    expect(body).toContain('Only the group admin can open a poll.');
+    expect(policy('weeks_insert')).toContain("status = 'poll_open'");
+  });
+
+  it('prevents reopening a completed week and moving a week elsewhere', () => {
+    const body = fn('guard_week_update');
+    expect(body).toContain('A completed week cannot be reopened.');
+    expect(body).toContain('A week cannot be moved to another group.');
+    expect(body).toContain('A week cannot be moved to another date.');
+  });
+
+  it('lets the scorer only complete the week', () => {
+    const body = fn('guard_week_update');
+    expect(body).toContain('The scorer can only complete the week.');
+    expect(body).toContain('The scorer cannot change the week setup.');
+  });
+
+  it('protects confirmed weeks from deletion', () => {
+    expect(fn('guard_week_update')).toContain('A confirmed week cannot be deleted.');
+  });
+});
+
+describe('group, invitation and membership escalation', () => {
+  it('creates the admin player for a new group inside one function', () => {
+    const body = fn('create_group');
+    expect(body).toContain('if exists (select 1 from public.players p where p.user_id = v_uid) then');
+    expect(body).toContain("values (v_group, v_uid, coalesce(v_display, 'Admin'), 'admin');");
+    expect(body).toContain('You already belong to a group.');
+  });
+
+  it('refuses admin invitations in the RPC, the policy and the trigger', () => {
     expect(fn('create_invitation')).toContain('Invitations cannot grant admin access.');
-    expect(fn('join_group')).toContain('That invitation has already been used.');
-    expect(fn('add_guest_player')).toContain('Only an admin can add players.');
-    expect(policy('invitations', 'invitations_select')).toContain('public.is_group_admin(group_id)');
+    expect(policy('invitations_insert')).toContain("role <> 'admin'");
+    expect(fn('guard_invitation_write')).toContain('Invitations cannot grant admin access.');
+    expect(table('invitations')).toContain("check (role in ('captain', 'player', 'scorer'))");
   });
 
-  it('a selected player voting OUT can still be flagged for review', () => {
-    expect(flatSql).toContain('flagged boolean not null default false');
-    expect(policy('availability', 'availability_update')).toContain('public.current_player_id()');
+  it('limits invitation management to the group admin', () => {
+    expect(policy('invitations_insert')).toContain('public.is_group_admin(group_id)');
+    expect(policy('invitations_select')).toContain('public.is_group_admin(group_id)');
+    expect(policy('invitations_delete')).toContain('public.is_group_admin(group_id)');
+    expect(fn('guard_invitation_write')).toContain('Invitations cannot be edited.');
+  });
+
+  it('redeems an invitation exactly once under a per-code lock', () => {
+    const body = fn('join_group');
+    expect(body).toContain("hashtext('turfxi:invite:' || v_code)");
+    expect(body).toContain('for update;');
+    expect(body).toContain('if v_inv.used_by is not null then');
+    expect(body).toContain('if v_inv.expires_at < now() then');
+    expect(body).toContain('and used_by is null;');
+    expect(body).toContain('if not found then');
+    expect(body).toContain('You already belong to a group.');
+    expect(body.indexOf('hashtext(')).toBeLessThan(body.indexOf('for update;'));
+  });
+
+  it('never lets a non-admin change roles or reactivate players', () => {
+    const body = fn('guard_player_update');
+    expect(body).toContain('if not v_admin then');
+    expect(body).toContain('Only the group admin can change roles or deactivate players.');
+    expect(policy('players_insert')).toContain('public.is_group_admin(group_id) and user_id is null');
+    expect(policy('players_update')).toContain('public.is_group_admin(group_id) or user_id = auth.uid()');
+  });
+
+  it('keeps at least one active admin in the group', () => {
+    expect(fn('guard_player_update')).toContain('A group needs at least one active admin.');
+    expect(fn('guard_player_delete')).toContain('A group needs at least one active admin.');
+  });
+
+  it('lets an admin add guests but not through the table API', () => {
+    const body = fn('add_guest_player');
+    expect(body).toContain('Only the group admin can add players.');
+    expect(body).toContain("values (v_group, null, v_name, 'player')");
+    expect(policy('players_insert')).toContain('user_id is null');
+  });
+
+  it('protects profile rows from being written for another user', () => {
+    const body = fn('guard_profile_write');
+    expect(body).toContain('if old.id <> auth.uid() then');
+    expect(body).toContain('Profiles are removed with the account.');
+    expect(policy('profiles_update_self')).toContain('with check (id = auth.uid())');
+  });
+});
+
+describe('destructive operations and history', () => {
+  it('refuses deleting a player who is part of confirmed history', () => {
+    const body = fn('guard_player_delete');
+    expect(body).toContain('Deactivate the player instead of deleting.');
+    expect(body).toContain("and w.status in ('frozen', 'completed')");
+    expect(body).toContain('join public.matches m on m.team_a_id = t.id or m.team_b_id = t.id');
+  });
+
+  it('refuses deactivating a selected player while the week is editable', () => {
+    const body = fn('guard_player_update');
+    expect(body).toContain('Remove them from the team before deactivating.');
+    expect(body).toContain("and w.status in ('poll_open', 'captains_set')");
+  });
+
+  it('refuses deleting a group that has match history', () => {
+    expect(fn('guard_group_delete')).toContain('This group has match history and cannot be deleted.');
+  });
+
+  it('treats a deactivated player as OUT everywhere', () => {
+    expect(fn('count_available_players')).toContain('p.active');
+    expect(fn('assign_captains')).toContain('and p.active;');
+    expect(fn('is_group_admin')).toContain('and p.active');
+    expect(fn('is_week_scorer')).toContain('and p.active');
+  });
+});
+
+describe('RLS coverage', () => {
+  it('scopes every table to the caller group', () => {
+    expect(policy('groups_select')).toContain('public.is_group_member(id)');
+    expect(policy('players_select')).toContain('public.is_group_member(group_id)');
+    expect(policy('weeks_select')).toContain('public.is_group_member(group_id)');
+    expect(policy('availability_select')).toContain('public.is_group_member(public.week_group_id(week_id))');
+    expect(policy('teams_select')).toContain('public.is_group_member(public.team_group_id(id))');
+    expect(policy('team_members_select')).toContain('public.is_group_member(public.team_group_id(team_id))');
+    expect(policy('matches_select')).toContain('public.is_group_member(group_id)');
+    expect(policy('profiles_select')).toContain('them.user_id = profiles.id');
+  });
+
+  it('never uses a blanket true policy', () => {
+    expect(sql).not.toMatch(/using\s*\(\s*true\s*\)/i);
+    expect(sql).not.toMatch(/with check\s*\(\s*true\s*\)/i);
+  });
+
+  it('pairs USING with WITH CHECK on every update policy', () => {
+    const updates = sql.match(/create policy [\s\S]*?;/g) ?? [];
+    const updatePolicies = updates.filter((block) => block.includes('for update'));
+    expect(updatePolicies.length).toBeGreaterThanOrEqual(6);
+    for (const block of updatePolicies) {
+      expect(block).toContain('using (');
+      expect(block).toContain('with check (');
+    }
+  });
+
+  it('restricts every policy to authenticated', () => {
+    const policies = sql.match(/create policy [\s\S]*?for (select|insert|update|delete) to \w+/g) ?? [];
+    expect(policies.length).toBeGreaterThanOrEqual(20);
+    for (const block of policies) {
+      expect(block).toContain('to authenticated');
+    }
+    expect(sql).not.toContain('to anon');
+  });
+
+  it('lets only admins insert weeks, teams and matches', () => {
+    expect(policy('weeks_insert')).toContain('public.is_group_admin(group_id)');
+    expect(policy('teams_insert')).toContain('public.is_group_admin(public.week_group_id(week_id))');
+    expect(policy('matches_insert')).toContain('public.is_group_admin(group_id)');
+  });
+});
+
+describe('realtime configuration', () => {
+  it('adds tables to the publication idempotently', () => {
+    const block = sql.slice(indexOfOrFail(sql, 'do $$'));
+    expect(block).toContain("select 1 from pg_publication where pubname = 'supabase_realtime'");
+    expect(block).toContain('from pg_publication_tables');
+    expect(block).toContain('alter publication supabase_realtime add table public.%I');
+    expect(block).toContain('foreach v_table in array v_tables loop');
+    // Never a bare, non-idempotent add.
+    expect(sql).not.toMatch(/alter publication supabase_realtime add table public\.\w+;/);
+  });
+});
+
+describe('app compatibility', () => {
+  it('keeps every RPC name and parameter the adapter calls', () => {
+    expect(fn('create_group')).toContain('p_name text');
+    expect(fn('create_invitation')).toContain('p_role text');
+    expect(fn('join_group')).toContain('p_code text');
+    expect(fn('add_guest_player')).toContain('p_name text');
+    expect(fn('assign_captains')).toContain('p_week_id uuid, p_captain_ids uuid[]');
+    expect(fn('clear_captains')).toContain('p_week_id uuid');
+    expect(fn('freeze_week')).toContain('p_week_id uuid');
+  });
+
+  it('returns the shapes the adapter reads', () => {
+    expect(fn('create_group')).toContain('returns uuid');
+    expect(fn('join_group')).toContain('returns uuid');
+    expect(fn('add_guest_player')).toContain('returns uuid');
+    expect(fn('create_invitation')).toContain('returns public.invitations');
+    expect(fn('create_invitation')).toContain('returning * into v_row');
+    expect(fn('assign_captains')).toContain('returns void');
+    expect(fn('freeze_week')).toContain('returns void');
+  });
+
+  it('keeps the column names the adapter selects and writes', () => {
+    expect(table('weeks')).toContain('week_start date not null');
+    expect(table('weeks')).toContain('poll_opened_at timestamptz');
+    expect(table('availability')).toContain('flagged boolean not null default false');
+    expect(table('matches')).toContain('scorer_player_id uuid');
+    expect(table('matches')).toContain('result jsonb');
+    expect(table('players')).toContain('user_id uuid references auth.users (id) on delete set null');
   });
 });
