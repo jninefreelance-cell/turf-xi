@@ -920,3 +920,108 @@ describe('direct update bypass guards', () => {
     expect(sql).toContain('revoke all on function public.match_has_result(jsonb) from public, anon');
   });
 });
+
+describe('week concurrency and captain eligibility', () => {
+  const weekGuard = () => fn('guard_week_update');
+  const guardLock = `perform pg_advisory_xact_lock(${LOCK}old.id::text));`;
+
+  it('requires ten IN players on the direct captain-assignment path too', () => {
+    const validator = fn('validate_captains_assignment');
+
+    // Same helper assign_captains() uses, so both paths share one threshold.
+    expect(validator).toContain('if public.count_available_players(p_week_id) < 10 then');
+    expect(validator).toContain(
+      "return 'At least 10 active players must be marked IN before captains are assigned.';",
+    );
+    expect(fn('assign_captains')).toContain('public.count_available_players(p_week_id) < 10');
+
+    // The gate runs before the validator can report success.
+    expect(indexOfOrFail(validator, 'count_available_players(p_week_id) < 10')).toBeLessThan(
+      indexOfOrFail(validator, 'return null;'),
+    );
+  });
+
+  it('runs that gate on a direct poll_open -> captains_set update', () => {
+    const body = weekGuard();
+
+    expect(body).toContain('v_reason := public.validate_captains_assignment(old.id);');
+    expect(body).toContain("raise exception '%', v_reason;");
+
+    // Checked before the role gate, so an admin gets no shortcut.
+    expect(indexOfOrFail(body, 'v_reason := public.validate_captains_assignment(old.id);')).toBeLessThan(
+      indexOfOrFail(body, 'if not v_admin and not public.is_week_scorer(old.id) then'),
+    );
+  });
+
+  it('takes the shared per-week lock before reading workflow state', () => {
+    const body = weekGuard();
+
+    expect(body).toContain(guardLock);
+
+    const lockAt = indexOfOrFail(body, guardLock);
+    expect(lockAt).toBeLessThan(indexOfOrFail(body, 'select w.status into v_locked_status'));
+    expect(lockAt).toBeLessThan(indexOfOrFail(body, "if tg_op = 'DELETE' then"));
+    expect(lockAt).toBeLessThan(indexOfOrFail(body, 'v_status_changed := new.status <> old.status;'));
+    expect(lockAt).toBeLessThan(
+      indexOfOrFail(body, 'v_reason := public.validate_captains_assignment'),
+    );
+    expect(lockAt).toBeLessThan(indexOfOrFail(body, 'v_reason := public.validate_week_freeze'));
+  });
+
+  it('re-reads the week under the lock and refuses a moved row', () => {
+    const body = weekGuard();
+    const lockAt = indexOfOrFail(body, guardLock);
+    const reReadAt = indexOfOrFail(
+      body,
+      'select w.status into v_locked_status from public.weeks w where w.id = old.id;',
+    );
+
+    expect(reReadAt).toBeGreaterThan(lockAt);
+    expect(reReadAt).toBeLessThan(
+      indexOfOrFail(body, 'v_status_changed := new.status <> old.status;'),
+    );
+    expect(body).toContain('if v_locked_status <> old.status then');
+    expect(body).toContain(
+      "raise exception 'This week changed while it was being updated. Reload and try again.';",
+    );
+  });
+
+  it('keeps every week path on one lock key so ordering cannot invert', () => {
+    const bodies = [
+      weekGuard(),
+      ...WORKFLOW_FUNCTIONS.map((name) => fn(name)),
+      fn('guard_availability_write'),
+      fn('guard_team_member_write'),
+    ];
+
+    for (const body of bodies) {
+      expect(body).toContain(`perform pg_advisory_xact_lock(${LOCK}`);
+      // One key only: no path takes a second, different week lock.
+      expect(body).not.toContain("pg_advisory_lock(hashtext('turfxi:week:");
+    }
+  });
+
+  it('checks captain availability at freeze even for a substitute-flagged row', () => {
+    const validator = fn('validate_week_freeze');
+
+    expect(validator).toContain('join public.players p on p.id = t.captain_player_id');
+    expect(validator).toContain('p.group_id <> v_group');
+    expect(validator).toContain('or not p.active');
+    expect(validator).toContain("coalesce(a.status, 'out') <> 'in'");
+    expect(validator).toContain(
+      "return 'Both captains must be active players of this group marked IN for this week.';",
+    );
+
+    // The captain check reads teams/players, so an is_substitute member row
+    // cannot hide an OUT or inactive captain.
+    const start = indexOfOrFail(validator, '-- A captain leads the side');
+    const end = indexOfOrFail(
+      validator,
+      "return 'Both captains must be active players of this group marked IN for this week.';",
+    );
+    expect(validator.slice(start, end)).not.toContain('team_members');
+
+    // And the guard applies it to a direct captains_set -> frozen update.
+    expect(weekGuard()).toContain('v_reason := public.validate_week_freeze(old.id);');
+  });
+});
