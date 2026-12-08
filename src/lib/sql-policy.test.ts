@@ -1014,7 +1014,10 @@ describe('week concurrency and captain eligibility', () => {
 
     // The captain check reads teams/players, so an is_substitute member row
     // cannot hide an OUT or inactive captain.
-    const start = indexOfOrFail(validator, '-- A captain leads the side');
+    const start = indexOfOrFail(
+      validator,
+      'join public.players p on p.id = t.captain_player_id',
+    );
     const end = indexOfOrFail(
       validator,
       "return 'Both captains must be active players of this group marked IN for this week.';",
