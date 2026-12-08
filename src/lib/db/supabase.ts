@@ -2,7 +2,6 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   Availability,
   Group,
-  Invitation,
   Match,
   MatchResult,
   Player,
@@ -26,12 +25,6 @@ import { isoDate } from '../format';
  * Requires supabase/migrations/0001_init.sql to be applied to the project:
  * it creates the tables, the RLS policies and the create_group/join_group RPCs.
  */
-
-interface ProfileRow {
-  id: string;
-  email: string;
-  display_name: string;
-}
 
 interface GroupRow {
   id: string;
@@ -486,8 +479,11 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
           if (deleteError) fail('Could not remove the player from the team', deleteError);
         }
       }
-      const { error } = await client.from('availability').update({ flagged: false }).eq('id', availabilityId);
-      if (error) fail('Could not resolve the review', error);
+      const { error: flagError } = await client
+        .from('availability')
+        .update({ flagged: false })
+        .eq('id', availabilityId);
+      if (flagError) fail('Could not resolve the review', flagError);
     },
 
     async assignCaptains(_session, weekId, captainPlayerIds) {
