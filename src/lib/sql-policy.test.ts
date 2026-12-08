@@ -429,9 +429,14 @@ describe('match and scoring permissions', () => {
 
   it('stops the scorer changing group, week, teams or scorer', () => {
     const body = fn('guard_match_write');
-    expect(body).toContain('The scorer cannot change the match setup.');
-    expect(body).toContain('or new.scorer_player_id is distinct from old.scorer_player_id');
+    // The confirmed setup is pinned for everyone, scorer and admin alike.
+    expect(body).toContain('The confirmed teams cannot be changed.');
+    expect(body).toContain('or new.team_a_id <> old.team_a_id');
+    expect(body).toContain('or new.team_b_id <> old.team_b_id');
+    expect(body).toContain('or new.week_id <> old.week_id');
+    expect(body).toContain('or new.group_id <> old.group_id');
     expect(body).toContain('The result can be saved once the teams are confirmed.');
+    expect(body).toContain('A match result is required to complete the match.');
   });
 
   it('completes the week together with the result and keeps history immutable', () => {
@@ -463,7 +468,9 @@ describe('week status transitions', () => {
   it('lets the scorer only complete the week', () => {
     const body = fn('guard_week_update');
     expect(body).toContain('The scorer can only complete the week.');
-    expect(body).toContain('The scorer cannot change the week setup.');
+    expect(body).toContain('The poll opening time cannot be changed now.');
+    expect(body).toContain('Invalid week status transition');
+    expect(body).toContain('Save the match result to complete this week.');
   });
 
   it('protects confirmed weeks from deletion', () => {
