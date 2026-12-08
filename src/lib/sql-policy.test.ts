@@ -141,12 +141,15 @@ describe('policies, definer functions and RPC grants are locked down', () => {
   });
 
   it('drops every policy it creates and targets authenticated only', () => {
-    const creates = sql.match(/create policy/g) ?? [];
-    const drops = sql.match(/drop policy if exists/g) ?? [];
-    expect(creates.length).toBeGreaterThan(25);
-    expect(creates.length).toBe(drops.length);
+    const statements = sql.match(/create policy[\s\S]*?;/g) ?? [];
+    expect(statements.length).toBeGreaterThan(25);
 
-    for (const statement of sql.match(/create policy[\s\S]*?;/g) ?? []) {
+    for (const statement of statements) {
+      const head = statement.match(/create policy (\w+) on public\.(\w+)/);
+      expect(head, flat(statement).slice(0, 80)).not.toBeNull();
+      const [, name, table] = head as RegExpMatchArray;
+      // Idempotent re-runs: every created policy has a matching drop first.
+      expect(flatSql).toContain(`drop policy if exists ${name} on public.${table}`);
       expect(flat(statement)).toContain('to authenticated');
     }
   });
