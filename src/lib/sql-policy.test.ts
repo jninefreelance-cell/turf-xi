@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import migration from '../../supabase/migrations/0001_init.sql?raw';
+import adapterSource from './db/supabase.ts?raw';
 
 /**
  * Static regression suite for the database migration.
@@ -222,8 +223,10 @@ describe('week workflow lock ordering', () => {
   it('re-reads the match and week after taking the lock in save_match_result', () => {
     const body = fn('save_match_result');
     const lock = indexOfOrFail(body, LOCK);
-    const reread = indexOfOrFail(body, 'join public.weeks w on w.id = m.week_id');
-    expect(lock).toBeLessThan(reread);
+    const rereadMatch = indexOfOrFail(body, 'select * into v_match from public.matches');
+    const rereadWeek = indexOfOrFail(body, 'select w.status into v_week_status');
+    expect(lock).toBeLessThan(rereadMatch);
+    expect(lock).toBeLessThan(rereadWeek);
     expect(body).toContain('if v_uid is null then');
     expect(body).toContain('Only the assigned scorer or the admin can save this result.');
   });
@@ -637,5 +640,50 @@ describe('app compatibility', () => {
     expect(table('matches')).toContain('scorer_player_id uuid');
     expect(table('matches')).toContain('result jsonb');
     expect(table('players')).toContain('user_id uuid references auth.users (id) on delete set null');
+  });
+});
+
+describe('final audit corrections', () => {
+  it('derives team names from a defined helper', () => {
+    expect(sql).toContain('create or replace function public.team_name_for(p_name text)');
+    expect(fn('assign_captains')).toContain('public.team_name_for(p.name)');
+    expect(sql).toContain('revoke all on function public.team_name_for(text) from public, anon');
+  });
+
+  it('lets join_group redeem an invitation while blocking edits', () => {
+    const body = fn('guard_invitation_write');
+    expect(body).toContain('An invitation can only be redeemed by the joining user.');
+    expect(body).toContain('That invitation has already been used.');
+    expect(body).toContain('new.role <> old.role');
+    expect(body).toContain('new.group_id <> old.group_id');
+    const join = fn('join_group');
+    expect(join).toContain('update public.invitations');
+    expect(join).toContain('used_by');
+  });
+
+  it('keeps completed matches immutable for admins too', () => {
+    const body = fn('guard_match_write');
+    const immutable = indexOfOrFail(body, 'A completed match can no longer be changed.');
+    const adminPath = indexOfOrFail(body, 'if not public.is_group_admin(v_group) then');
+    expect(immutable).toBeLessThan(adminPath);
+  });
+
+  it('refuses to reopen a confirmed week', () => {
+    const body = fn('guard_week_update');
+    expect(body).toContain("old.status = 'frozen' and new.status not in ('frozen', 'completed')");
+    expect(body).toContain('A confirmed week cannot be reopened.');
+  });
+
+  it('checks player activity through a boolean variable', () => {
+    const body = fn('guard_team_member_write');
+    expect(body).toContain('v_player_active boolean');
+    expect(body).toContain('select p.group_id, p.active into v_player_group, v_player_active');
+    expect(body).toContain('if not v_player_active then');
+  });
+
+  it('saves results through the atomic RPC from the adapter', () => {
+    expect(adapterSource).toContain("rpc('save_match_result'");
+    expect(adapterSource).toContain('p_match_id: matchId');
+    expect(adapterSource).toContain('p_result: result');
   });
 });
