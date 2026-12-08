@@ -483,7 +483,7 @@ describe('direct status updates cannot skip workflow validation', () => {
 
   it('validates the produced week state before the role gate', () => {
     const body = guard();
-    const gate = body.indexOf('v_admin := public.is_group_admin(old.group_id);');
+    const gate = body.indexOf('if not v_admin and not public.is_week_scorer(old.id) then');
     expect(gate).toBeGreaterThan(-1);
     expect(body).toContain('if v_status_changed then');
     expect(body).toContain('v_reason := public.validate_captains_assignment(old.id);');
