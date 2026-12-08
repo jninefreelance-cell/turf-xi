@@ -666,8 +666,12 @@ describe('final audit corrections', () => {
   it('keeps completed matches immutable for admins too', () => {
     const body = fn('guard_match_write');
     const immutable = indexOfOrFail(body, 'A completed match can no longer be changed.');
-    const adminPath = indexOfOrFail(body, 'if not public.is_group_admin(v_group) then');
-    expect(immutable).toBeLessThan(adminPath);
+    const scorerPath = indexOfOrFail(body, 'if not public.is_week_scorer(old.week_id) then');
+    // The guard sits outside both branches: it precedes the scorer check and
+    // the update branch's admin check (the last is_group_admin call).
+    const updateAdminPath = body.lastIndexOf('if not public.is_group_admin(v_group) then');
+    expect(immutable).toBeLessThan(scorerPath);
+    expect(immutable).toBeLessThan(updateAdminPath);
   });
 
   it('refuses to reopen a confirmed week', () => {
