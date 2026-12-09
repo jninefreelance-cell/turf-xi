@@ -45,7 +45,7 @@ function tableBlock(table: string): string {
 function tableColumns(table: string): string[] {
   return Array.from(
     tableBlock(table).matchAll(
-      new RegExp(`^\\s{2}([a-z_][a-z0-9_]*)\\s+${COLUMN_TYPE}\\b`, 'gm'),
+      new RegExp(`^\\s+([a-z_][a-z0-9_]*)\\s+${COLUMN_TYPE}\\b`, 'gm'),
     ),
   ).map((match) => match[1]);
 }
@@ -102,7 +102,7 @@ function rowFields(rowInterface: string): string[] {
   const match = adapterSource.match(new RegExp(`interface ${rowInterface} \\{([\\s\\S]*?)\\n\\}`));
   expect(match, `interface ${rowInterface} is missing from the adapter`).not.toBeNull();
   return Array.from(
-    (match as RegExpMatchArray)[1].matchAll(/^\s{2}([a-z_][a-z0-9_]*)\s*:/gm),
+    (match as RegExpMatchArray)[1].matchAll(/^\s+([a-z_][a-z0-9_]*)\s*:/gm),
   ).map((field) => field[1]);
 }
 
