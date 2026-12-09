@@ -15,7 +15,6 @@ import type {
   Week,
 } from '../types';
 import type { DataAdapter, PlayerPatch } from './types';
-import { validateTeams } from '../domain';
 
 /**
  * Supabase adapter. Implements the same contract as the on-device adapter, so
@@ -404,85 +403,34 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
       if (error) fail('Could not remove the player', error);
     },
 
-    async openPoll(session, weekStart) {
-      const groupId = await currentGroupId(session);
-      if (!groupId) throw new Error('You have not joined a group yet.');
-      const { data, error } = await client
-        .from('weeks')
-        .upsert(
-          {
-            group_id: groupId,
-            week_start: weekStart,
-            status: 'poll_open',
-            poll_opened_at: new Date().toISOString(),
-          },
-          { onConflict: 'group_id,week_start' },
-        )
-        .select('*')
-        .single();
+    async openPoll(_session, weekStart) {
+      // The week row is created inside a locked, admin-only RPC. A direct insert
+      // could race a freeze or a captain assignment, so the client never writes
+      // the weeks table itself.
+      const { data, error } = await client.rpc('open_week', {
+        p_week_start: weekStart,
+      });
       if (error) fail('Could not open the poll', error);
       return mapWeek(data as WeekRow);
     },
 
-    async setAvailability(session, weekId, playerId, status) {
-      const [weekRes, teamsRes] = await Promise.all([
-        client.from('weeks').select('*').eq('id', weekId).single(),
-        client.from('teams').select('id').eq('week_id', weekId),
-      ]);
-      if (weekRes.error) fail('Could not load the week', weekRes.error);
-      const week = mapWeek(weekRes.data as WeekRow);
-      if (week.status === 'frozen' || week.status === 'completed') {
-        throw new Error('Availability is frozen for this week.');
-      }
-      const teamIds = ((teamsRes.data ?? []) as { id: string }[]).map((row) => row.id);
-      let selected = false;
-      if (teamIds.length > 0) {
-        const { data } = await client
-          .from('team_members')
-          .select('id')
-          .in('team_id', teamIds)
-          .eq('player_id', playerId);
-        selected = ((data ?? []) as { id: string }[]).length > 0;
-      }
-      const { error } = await client.from('availability').upsert(
-        {
-          week_id: weekId,
-          player_id: playerId,
-          status,
-          updated_at: new Date().toISOString(),
-          flagged: status === 'out' && selected,
-        },
-        { onConflict: 'week_id,player_id' },
-      );
+    async setAvailability(_session, weekId, playerId, status) {
+      // One locked call: the RPC re-checks the week status after taking the week
+      // gate, so a vote cannot land while a freeze is in flight.
+      const { error } = await client.rpc('set_availability', {
+        p_week_id: weekId,
+        p_player_id: playerId,
+        p_status: status,
+      });
       if (error) fail('Could not save the vote', error);
-      void session;
     },
 
     async resolveReview(_session, availabilityId, action) {
-      const { data, error } = await client
-        .from('availability')
-        .select('*')
-        .eq('id', availabilityId)
-        .single();
-      if (error) fail('Could not load the review item', error);
-      const row = data as AvailabilityRow;
-      if (action === 'remove') {
-        const { data: teamRows } = await client.from('teams').select('id').eq('week_id', row.week_id);
-        const teamIds = ((teamRows ?? []) as { id: string }[]).map((team) => team.id);
-        if (teamIds.length > 0) {
-          const { error: deleteError } = await client
-            .from('team_members')
-            .delete()
-            .in('team_id', teamIds)
-            .eq('player_id', row.player_id);
-          if (deleteError) fail('Could not remove the player from the team', deleteError);
-        }
-      }
-      const { error: flagError } = await client
-        .from('availability')
-        .update({ flagged: false })
-        .eq('id', availabilityId);
-      if (flagError) fail('Could not resolve the review', flagError);
+      const { error } = await client.rpc('resolve_availability_review', {
+        p_availability_id: availabilityId,
+        p_action: action,
+      });
+      if (error) fail('Could not resolve the review', error);
     },
 
     async assignCaptains(_session, weekId, captainPlayerIds) {
@@ -501,55 +449,38 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
     },
 
     async addToTeam(_session, teamId, playerId) {
-      const { error } = await client
-        .from('team_members')
-        .insert({ team_id: teamId, player_id: playerId, is_substitute: false });
+      const { error } = await client.rpc('add_team_member', {
+        p_team_id: teamId,
+        p_player_id: playerId,
+      });
       if (error) fail('Could not add the player to the team', error);
     },
 
     async removeFromTeam(_session, memberId) {
-      const { error } = await client.from('team_members').delete().eq('id', memberId);
+      const { error } = await client.rpc('remove_team_member', { p_member_id: memberId });
       if (error) fail('Could not remove the player', error);
     },
 
     async setSubstitute(_session, memberId, isSubstitute) {
-      const { error } = await client
-        .from('team_members')
-        .update({ is_substitute: isSubstitute })
-        .eq('id', memberId);
+      const { error } = await client.rpc('set_team_substitute', {
+        p_member_id: memberId,
+        p_is_substitute: isSubstitute,
+      });
       if (error) fail('Could not update the player', error);
     },
 
     async freezeWeek(_session, weekId) {
-      const [teamsRes, membersRes, availabilityRes] = await Promise.all([
-        client.from('teams').select('*').eq('week_id', weekId),
-        client.from('team_members').select('*'),
-        client.from('availability').select('*').eq('week_id', weekId),
-      ]);
-      if (teamsRes.error) fail('Could not load the teams', teamsRes.error);
-      if (availabilityRes.error) fail('Could not load availability', availabilityRes.error);
-      const teams = ((teamsRes.data ?? []) as TeamRow[]).map(mapTeam);
-      const teamIds = new Set(teams.map((team) => team.id));
-      const members = ((membersRes.data ?? []) as TeamMemberRow[])
-        .filter((row) => teamIds.has(row.team_id))
-        .map(mapTeamMember);
-      const availability = ((availabilityRes.data ?? []) as AvailabilityRow[]).map(mapAvailability);
-      const validation = validateTeams({
-        teams,
-        teamMembers: members,
-        inPlayerIds: availability.filter((row) => row.status === 'in').map((row) => row.playerId),
-        weekId,
-      });
-      if (!validation.ok) throw new Error(validation.errors[0]);
+      // The database validates under the week gate: checking here first would
+      // read stale rows and could pass a team set that changed a moment later.
       const { error } = await client.rpc('freeze_week', { p_week_id: weekId });
       if (error) fail('Could not confirm the teams', error);
     },
 
     async assignScorer(_session, matchId, playerId) {
-      const { error } = await client
-        .from('matches')
-        .update({ scorer_player_id: playerId })
-        .eq('id', matchId);
+      const { error } = await client.rpc('assign_scorer', {
+        p_match_id: matchId,
+        p_player_id: playerId,
+      });
       if (error) fail('Could not assign the scorer', error);
     },
 
