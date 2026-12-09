@@ -397,6 +397,10 @@ describe('locked write path: roster, group and invitation writes', () => {
     expect(migrationSql).toContain(
       'revoke all on function public.lock_roster(uuid) from public, anon, authenticated;',
     );
+    expect(migrationSql).toContain(
+      'revoke all on function public.lock_group_history(uuid) from public, anon, authenticated;',
+    );
     expect(adapterSource).not.toContain("client.rpc('lock_roster'");
+    expect(adapterSource).not.toContain("client.rpc('lock_group_history'");
   });
 });

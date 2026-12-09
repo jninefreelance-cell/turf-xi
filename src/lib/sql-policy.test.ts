@@ -217,10 +217,17 @@ describe('week workflow lock ordering', () => {
       expect(body).toContain(`${LOCK}p_week_id::text));`);
     }
     expect(fn('save_match_result')).toContain(`${LOCK}v_match.week_id::text));`);
-    // No second, different week lock expression anywhere.
+    // No second, different week lock expression anywhere. Groups and accounts
+    // have their own keys, taken before any week gate.
     const locks = sql.match(/hashtext\('turfxi:[a-z]+:'/g) ?? [];
     expect(new Set(locks)).toEqual(
-      new Set(["hashtext('turfxi:week:'", "hashtext('turfxi:invite:'", "hashtext('turfxi:open:'"]),
+      new Set([
+        "hashtext('turfxi:week:'",
+        "hashtext('turfxi:invite:'",
+        "hashtext('turfxi:open:'",
+        "hashtext('turfxi:group:'",
+        "hashtext('turfxi:user:'",
+      ]),
     );
   });
 
@@ -706,7 +713,9 @@ describe('RLS coverage', () => {
   it('pairs USING with WITH CHECK on every update policy', () => {
     const updates = sql.match(/create policy [\s\S]*?;/g) ?? [];
     const updatePolicies = updates.filter((block) => block.includes('for update'));
-    expect(updatePolicies.length).toBeGreaterThanOrEqual(3);
+    // profiles is the only table a client may still update directly.
+    expect(updatePolicies.length).toBe(1);
+    expect(updatePolicies[0]).toContain('on public.profiles');
     for (const block of updatePolicies) {
       expect(block).toContain('using (');
       expect(block).toContain('with check (');
@@ -715,7 +724,8 @@ describe('RLS coverage', () => {
 
   it('restricts every policy to authenticated', () => {
     const policies = sql.match(/create policy [\s\S]*?for (select|insert|update|delete) to \w+/g) ?? [];
-    expect(policies.length).toBeGreaterThanOrEqual(19);
+    // Only read policies remain, plus the self-scoped profiles writes.
+    expect(policies.length).toBeGreaterThanOrEqual(11);
     for (const block of policies) {
       expect(block).toContain('to authenticated');
     }
