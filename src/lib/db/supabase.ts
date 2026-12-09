@@ -347,10 +347,10 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
       if (error) fail('Could not create the group', error);
     },
 
-    async renameGroup(session, name) {
-      const groupId = await currentGroupId(session);
-      if (!groupId) throw new Error('You have not joined a group yet.');
-      const { error } = await client.from('groups').update({ name: name.trim() }).eq('id', groupId);
+    async renameGroup(_session, name) {
+      // Only the name is writable, and only through the admin RPC: the groups
+      // table is read-only for clients so ownership can never be reassigned.
+      const { error } = await client.rpc('rename_group', { p_name: name.trim() });
       if (error) fail('Could not rename the group', error);
     },
 
@@ -372,7 +372,9 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
     },
 
     async revokeInvitation(_session, invitationId) {
-      const { error } = await client.from('invitations').delete().eq('id', invitationId);
+      const { error } = await client.rpc('revoke_invitation', {
+        p_invitation_id: invitationId,
+      });
       if (error) fail('Could not revoke the invitation', error);
     },
 
@@ -389,17 +391,24 @@ export function createSupabaseAdapter(url: string, anonKey: string): DataAdapter
     },
 
     async updatePlayer(_session, playerId, patch: PlayerPatch) {
-      const update: Record<string, unknown> = {};
-      if (patch.name !== undefined) update.name = patch.name.trim();
-      if (patch.role !== undefined) update.role = patch.role;
-      if (patch.active !== undefined) update.active = patch.active;
-      if (Object.keys(update).length === 0) return;
-      const { error } = await client.from('players').update(update).eq('id', playerId);
+      if (patch.name === undefined && patch.role === undefined && patch.active === undefined) {
+        return;
+      }
+      // A name, role or active flag all feed the week workflow (the IN count,
+      // captain eligibility, squad membership), so the database applies them
+      // under the group lock and the mutable-week gates. group_id and user_id
+      // are not parameters: a player can never be moved or relinked.
+      const { error } = await client.rpc('update_player', {
+        p_player_id: playerId,
+        p_name: patch.name === undefined ? null : patch.name.trim(),
+        p_role: patch.role ?? null,
+        p_active: patch.active ?? null,
+      });
       if (error) fail('Could not update the player', error);
     },
 
     async removePlayer(_session, playerId) {
-      const { error } = await client.from('players').delete().eq('id', playerId);
+      const { error } = await client.rpc('remove_player', { p_player_id: playerId });
       if (error) fail('Could not remove the player', error);
     },
 
