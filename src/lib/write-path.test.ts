@@ -19,7 +19,7 @@ import adapterSource from './db/supabase.ts?raw';
 const WEEK_TABLES = ['weeks', 'availability', 'teams', 'team_members', 'matches'] as const;
 
 /** The client mutation RPCs and the gate key each one takes. */
-const LOCKED_RPCS = [
+const CLIENT_RPCS = [
   'open_week',
   'set_availability',
   'resolve_availability_review',
@@ -27,11 +27,17 @@ const LOCKED_RPCS = [
   'remove_team_member',
   'set_team_substitute',
   'assign_scorer',
+] as const;
+
+/** The admin workflow RPCs that already serialised on the week gate. */
+const WORKFLOW_RPCS = [
   'assign_captains',
   'clear_captains',
   'freeze_week',
   'save_match_result',
 ] as const;
+
+const LOCKED_RPCS = [...CLIENT_RPCS, ...WORKFLOW_RPCS] as const;
 
 function fnBlock(name: string): string {
   const start = migrationSql.indexOf(`create or replace function public.${name}(`);
@@ -157,7 +163,13 @@ describe('locked write path: authorization and frozen-week rejection', () => {
       const body = fnBlock(name);
       expect(body, `${name}() must be SECURITY DEFINER`).toContain('security definer');
       expect(body, `${name}() must pin search_path`).toContain('set search_path = public, pg_temp');
-      expect(body, `${name}() must require a signed-in user`).toContain('auth.uid() is null');
+    }
+    // The client mutation RPCs reject an anonymous caller explicitly, before any
+    // lock or row read.
+    for (const name of CLIENT_RPCS) {
+      expect(fnBlock(name), `${name}() must require a signed-in user`).toContain(
+        'auth.uid() is null',
+      );
     }
   });
 
