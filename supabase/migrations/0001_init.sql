@@ -381,6 +381,35 @@ as $$
      and p.group_id = w.group_id;
 $$;
 
+-- Serialise a group's roster writes, then gate its mutable weeks.
+--
+-- The group lock serialises roster changes even when the group has no week in
+-- flight, which is what keeps the "at least one active admin" count honest.
+-- The week gates are then taken in ascending id order: two roster operations
+-- request the same weeks in the same order, so they cannot deadlock.
+create or replace function public.lock_roster(p_group_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_week uuid;
+begin
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || p_group_id::text));
+
+  for v_week in
+    select w.id
+      from public.weeks w
+     where w.group_id = p_group_id
+       and w.status in ('poll_open', 'captains_set')
+     order by w.id
+  loop
+    perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+  end loop;
+end;
+$$;
+
 -- Team names come from the captain's name.
 create or replace function public.team_name_for(p_name text)
 returns text
@@ -391,6 +420,25 @@ as $$
   select coalesce(nullif(trim(p_name), ''), 'Captain') || '''s XI';
 $$;
 
+-- ---------------------------------------------------------------------------
+-- Lock hierarchy
+--
+-- Every write path in this file takes locks in this order and never in the
+-- reverse one, so no wait-for cycle can form:
+--
+--   1. turfxi:user:<uid>      create_group (one group per account)
+--   2. turfxi:invite:<code>   join_group redemption, revoke_invitation
+--   3. turfxi:group:<id>      lock_roster, rename_group, delete_group
+--   4. turfxi:week:<id>       the week gate, always ascending by week id
+--   5. row locks              weeks -> teams -> team_members ->
+--                             availability -> matches -> players
+--
+-- A single-week RPC holds exactly one week gate and never waits for a second.
+-- Roster RPCs take the group lock and then every mutable week gate of that
+-- group through lock_roster(), ascending by id, so two of them cannot cross.
+-- Guard triggers never take an advisory lock: PostgreSQL has already locked the
+-- target row before a BEFORE trigger runs, which would invert this order.
+-- ---------------------------------------------------------------------------
 -- ---------------------------------------------------------------------------
 -- Guard triggers
 -- ---------------------------------------------------------------------------
@@ -1419,57 +1467,39 @@ create policy groups_select on public.groups
   for select to authenticated
   using (public.is_group_member(id));
 
+-- Groups are created only by create_group(), which writes the group and its
+-- admin membership in one transaction, and changed only by rename_group() and
+-- delete_group(). A direct INSERT could leave a group with no admin, a direct
+-- UPDATE could rewrite created_by, and a direct DELETE could cascade past the
+-- week-history protections without holding a single lock.
 drop policy if exists groups_insert on public.groups;
-create policy groups_insert on public.groups
-  for insert to authenticated
-  with check (created_by = auth.uid() and public.current_group_id() is null);
-
 drop policy if exists groups_update on public.groups;
-create policy groups_update on public.groups
-  for update to authenticated
-  using (public.is_group_admin(id))
-  with check (public.is_group_admin(id));
-
 drop policy if exists groups_delete on public.groups;
-create policy groups_delete on public.groups
-  for delete to authenticated
-  using (public.is_group_admin(id));
 
 drop policy if exists players_select on public.players;
 create policy players_select on public.players
   for select to authenticated
   using (public.is_group_member(group_id));
 
+-- Roster writes go through update_player / remove_player, add_guest_player,
+-- join_group and create_group, all of which hold the group lock and the
+-- mutable-week gates. A direct write could deactivate a captain, delete a
+-- selected player or demote the last admin without ever taking that gate.
 drop policy if exists players_insert on public.players;
-create policy players_insert on public.players
-  for insert to authenticated
-  with check (public.is_group_admin(group_id) and user_id is null);
-
 drop policy if exists players_update on public.players;
-create policy players_update on public.players
-  for update to authenticated
-  using (public.is_group_admin(group_id) or user_id = auth.uid())
-  with check (public.is_group_admin(group_id) or user_id = auth.uid());
-
 drop policy if exists players_delete on public.players;
-create policy players_delete on public.players
-  for delete to authenticated
-  using (public.is_group_admin(group_id) and user_id is distinct from auth.uid());
 
 drop policy if exists invitations_select on public.invitations;
 create policy invitations_select on public.invitations
   for select to authenticated
   using (public.is_group_admin(group_id));
 
+-- Invitations are created only by create_invitation(), redeemed only by
+-- join_group() under a per-code lock, and removed only by revoke_invitation().
+-- The guard trigger stays as defence in depth: it still rejects an admin role
+-- and any edit of a code that has already been redeemed.
 drop policy if exists invitations_insert on public.invitations;
-create policy invitations_insert on public.invitations
-  for insert to authenticated
-  with check (public.is_group_admin(group_id) and role <> 'admin' and created_by = auth.uid());
-
 drop policy if exists invitations_delete on public.invitations;
-create policy invitations_delete on public.invitations
-  for delete to authenticated
-  using (public.is_group_admin(group_id));
 
 drop policy if exists weeks_select on public.weeks;
 create policy weeks_select on public.weeks
@@ -1549,6 +1579,16 @@ begin
   if length(v_name) < 2 then
     raise exception 'Give your group a name.';
   end if;
+
+  if length(v_name) > 60 then
+    raise exception 'Group names are limited to 60 characters.';
+  end if;
+
+  -- One account can own only one group. Serialising per account turns a double
+  -- submit into a clear error instead of a unique violation, and the group row
+  -- and its admin player row are written in this one transaction: a failure can
+  -- never leave a group behind with no admin in it.
+  perform pg_advisory_xact_lock(hashtext('turfxi:user:' || v_uid::text));
 
   if exists (select 1 from public.players p where p.user_id = v_uid) then
     raise exception 'You already belong to a group.';
@@ -1646,6 +1686,12 @@ begin
    where i.code = v_code
    for update;
 
+  -- Then the group lock, so the new membership cannot land in the middle of a
+  -- roster change or a freeze for that group.
+  if v_inv.id is not null then
+    perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_inv.group_id::text));
+  end if;
+
   if v_inv.id is null then
     raise exception 'That invitation code is not valid.';
   end if;
@@ -1708,6 +1754,10 @@ begin
     raise exception 'Enter the player name.';
   end if;
 
+  if length(v_name) > 60 then
+    raise exception 'Player names are limited to 60 characters.';
+  end if;
+
   select p.group_id into v_group
     from public.players p
    where p.user_id = v_uid
@@ -1722,11 +1772,395 @@ begin
     raise exception 'Only the group admin can add players.';
   end if;
 
+  -- The new player has no vote, so they cannot change a week's IN count, but
+  -- the membership change is still serialised with every other roster write.
+  perform public.lock_roster(v_group);
+
   insert into public.players (group_id, user_id, name, role)
   values (v_group, null, v_name, 'player')
   returning id into v_player;
 
   return v_player;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Roster, group and invitation RPCs
+--
+-- players, groups and invitations are read-only for clients too. Each of these
+-- writes can change what a captain assignment or a freeze sees (the IN count,
+-- captain eligibility, squad membership, the group itself), so each one is an
+-- RPC that takes the group lock and the mutable-week gates through
+-- lock_roster() BEFORE it reads any of that state or touches a row.
+-- ---------------------------------------------------------------------------
+create or replace function public.update_player(
+  p_player_id uuid,
+  p_name text default null,
+  p_role text default null,
+  p_active boolean default null
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_user uuid;
+  v_role text;
+  v_active boolean;
+  v_name text := trim(coalesce(p_name, ''));
+  v_is_admin boolean;
+begin
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select p.group_id into v_group from public.players p where p.id = p_player_id;
+
+  if v_group is null then
+    raise exception 'Player not found.';
+  end if;
+
+  -- Cheap authorisation before locking, so an outsider cannot make the group
+  -- wait on a lock it has no business taking. Recomputed under the lock below.
+  if not public.is_group_admin(v_group) and not exists (
+    select 1 from public.players p where p.id = p_player_id and p.user_id = v_uid
+  ) then
+    raise exception 'You can only edit your own player row.';
+  end if;
+
+  perform public.lock_roster(v_group);
+
+  -- Re-read under the locks: another roster write may have committed while this
+  -- call was queuing for them.
+  select p.group_id, p.user_id, p.role, p.active
+    into v_group, v_user, v_role, v_active
+    from public.players p
+   where p.id = p_player_id
+   for update;
+
+  if v_group is null then
+    raise exception 'Player not found.';
+  end if;
+
+  v_is_admin := public.is_group_admin(v_group);
+
+  if not v_is_admin then
+    if p_role is distinct from v_role then
+      raise exception 'Only the group admin can change roles.';
+    end if;
+    if p_active is distinct from v_active then
+      raise exception 'Only the group admin can activate or deactivate players.';
+    end if;
+  end if;
+
+  if p_name is not null and (length(v_name) < 1 or length(v_name) > 60) then
+    raise exception 'Player names must be 1 to 60 characters.';
+  end if;
+
+  if p_role is not null and p_role not in ('admin', 'captain', 'player', 'scorer') then
+    raise exception 'Unknown player role.';
+  end if;
+
+  -- Guests (players with no account) exist only to fill a squad.
+  if v_user is null and p_role is not null and p_role <> 'player' then
+    raise exception 'A guest player cannot be given a role.';
+  end if;
+
+  if v_is_admin then
+    -- A week that is still being built depends on this row: the freeze needs
+    -- both captains active and IN, and count_available_players() only counts
+    -- active players. Refuse the change instead of breaking that week.
+    if exists (
+      select 1
+        from public.teams t
+        join public.weeks w on w.id = t.week_id
+       where t.captain_player_id = p_player_id
+         and w.status in ('poll_open', 'captains_set')
+    ) then
+      raise exception 'This player is a captain of a week that is still open. Reset the captains first.';
+    end if;
+
+    if coalesce(p_active, v_active) = false and exists (
+      select 1
+        from public.team_members tm
+        join public.teams t on t.id = tm.team_id
+        join public.weeks w on w.id = t.week_id
+       where tm.player_id = p_player_id
+         and w.status in ('poll_open', 'captains_set')
+    ) then
+      raise exception 'This player is in a selected team. Remove them from the team before deactivating.';
+    end if;
+
+    -- Last-active-admin protection, evaluated under the group lock so two
+    -- admins demoting each other cannot both succeed.
+    if v_role = 'admin' and v_active
+       and (coalesce(p_role, v_role) <> 'admin' or coalesce(p_active, v_active) = false) then
+      if not exists (
+        select 1 from public.players p
+         where p.group_id = v_group
+           and p.id <> p_player_id
+           and p.role = 'admin'
+           and p.active
+      ) then
+        raise exception 'A group needs at least one active admin.';
+      end if;
+    end if;
+  end if;
+
+  -- group_id and user_id are deliberately not parameters: a player can never be
+  -- moved to another group or relinked to another account.
+  update public.players
+     set name = case when p_name is null then name else v_name end,
+         role = coalesce(p_role, role),
+         active = coalesce(p_active, active)
+   where id = p_player_id;
+end;
+$$;
+
+-- Deleting a player is only allowed while nothing depends on them: no squad
+-- membership, vote, captaincy or scorer role in a week that is already set up.
+-- Everything else must be deactivated, which keeps the historical record.
+create or replace function public.remove_player(p_player_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_user uuid;
+  v_role text;
+  v_active boolean;
+begin
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select p.group_id into v_group from public.players p where p.id = p_player_id;
+
+  if v_group is null then
+    raise exception 'Player not found.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can remove players.';
+  end if;
+
+  perform public.lock_roster(v_group);
+
+  select p.group_id, p.user_id, p.role, p.active
+    into v_group, v_user, v_role, v_active
+    from public.players p
+   where p.id = p_player_id
+   for update;
+
+  if v_group is null then
+    raise exception 'Player not found.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can remove players.';
+  end if;
+
+  if v_user = v_uid then
+    raise exception 'You cannot remove your own player row.';
+  end if;
+
+  if exists (
+    select 1
+      from public.team_members tm
+      join public.teams t on t.id = tm.team_id
+      join public.weeks w on w.id = t.week_id
+     where tm.player_id = p_player_id
+       and w.status in ('poll_open', 'captains_set')
+  ) then
+    raise exception 'This player is in a selected team. Remove them from the team first.';
+  end if;
+
+  if exists (
+    select 1 from public.weeks w
+     where w.group_id = v_group
+       and w.status in ('captains_set', 'frozen', 'completed')
+       and (
+         exists (
+           select 1 from public.availability a
+            where a.week_id = w.id and a.player_id = p_player_id
+         )
+         or exists (
+           select 1 from public.team_members tm
+             join public.teams t on t.id = tm.team_id
+            where t.week_id = w.id and tm.player_id = p_player_id
+         )
+         or exists (
+           select 1 from public.teams t
+            where t.week_id = w.id and t.captain_player_id = p_player_id
+         )
+       )
+  ) then
+    raise exception 'This player is part of a week that is already set up. Deactivate the player instead of deleting.';
+  end if;
+
+  if exists (
+    select 1 from public.matches m
+     where m.group_id = v_group and m.scorer_player_id = p_player_id
+  ) then
+    raise exception 'This player is the scorer of a recorded match. Deactivate the player instead of deleting.';
+  end if;
+
+  if v_role = 'admin' and v_active and not exists (
+    select 1 from public.players p
+     where p.group_id = v_group
+       and p.id <> p_player_id
+       and p.role = 'admin'
+       and p.active
+  ) then
+    raise exception 'A group needs at least one active admin.';
+  end if;
+
+  -- A vote in a plain open poll cascades away with the player: that week has
+  -- not been built yet, and the week gate taken above means no captain
+  -- assignment or freeze can be reading it right now.
+  delete from public.players where id = p_player_id;
+end;
+$$;
+
+-- Only the name is writable. created_by and created_at are not parameters, so
+-- ownership can never be reassigned through this path.
+create or replace function public.rename_group(p_name text)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_name text := trim(coalesce(p_name, ''));
+begin
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  v_group := public.current_group_id();
+
+  if v_group is null then
+    raise exception 'You have not joined a group yet.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can rename the group.';
+  end if;
+
+  if length(v_name) < 2 or length(v_name) > 60 then
+    raise exception 'Group names must be 2 to 60 characters.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
+
+  update public.groups set name = v_name where id = v_group;
+end;
+$$;
+
+-- A group is deleted as a whole or not at all. History protects itself: any
+-- match, any week that is already set up, or any team means the group must be
+-- kept. The group lock plus every week gate means a concurrent freeze cannot
+-- commit a week that this cascade is about to remove.
+create or replace function public.delete_group()
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_week uuid;
+begin
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  v_group := public.current_group_id();
+
+  if v_group is null then
+    raise exception 'You have not joined a group yet.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can delete the group.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
+
+  -- Every week of the group, not only the mutable ones: the cascade removes
+  -- them all, so it must not overlap a freeze that is mid-flight.
+  for v_week in
+    select w.id from public.weeks w where w.group_id = v_group order by w.id
+  loop
+    perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+  end loop;
+
+  if exists (select 1 from public.matches m where m.group_id = v_group) then
+    raise exception 'This group has match history and cannot be deleted.';
+  end if;
+
+  if exists (
+    select 1 from public.weeks w
+     where w.group_id = v_group
+       and w.status in ('captains_set', 'frozen', 'completed')
+  ) then
+    raise exception 'This group has a week in progress or confirmed. Reset or finish it first.';
+  end if;
+
+  if exists (
+    select 1
+      from public.teams t
+      join public.weeks w on w.id = t.week_id
+     where w.group_id = v_group
+  ) then
+    raise exception 'This group has teams. Reset the captains first.';
+  end if;
+
+  delete from public.groups where id = v_group;
+end;
+$$;
+
+create or replace function public.revoke_invitation(p_invitation_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_group uuid;
+  v_code text;
+begin
+  if v_uid is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select i.group_id, i.code into v_group, v_code
+    from public.invitations i
+   where i.id = p_invitation_id;
+
+  if v_group is null then
+    raise exception 'Invitation not found.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can revoke invitations.';
+  end if;
+
+  -- Same key join_group uses, so a revocation cannot interleave with a
+  -- redemption that is already in flight.
+  perform pg_advisory_xact_lock(hashtext('turfxi:invite:' || v_code));
+
+  delete from public.invitations where id = p_invitation_id;
 end;
 $$;
 
@@ -2659,6 +3093,21 @@ begin
 end;
 $$;
 
+revoke all on function public.update_player(uuid, text, text, boolean) from public, anon;
+grant execute on function public.update_player(uuid, text, text, boolean) to authenticated;
+revoke all on function public.remove_player(uuid) from public, anon;
+grant execute on function public.remove_player(uuid) to authenticated;
+revoke all on function public.rename_group(text) from public, anon;
+grant execute on function public.rename_group(text) to authenticated;
+revoke all on function public.delete_group() from public, anon;
+grant execute on function public.delete_group() to authenticated;
+revoke all on function public.revoke_invitation(uuid) from public, anon;
+grant execute on function public.revoke_invitation(uuid) to authenticated;
+
+-- Internal helper: it takes the gates of a whole group's weeks, so it must not
+-- be callable as an RPC or a client could block that group's workflow.
+revoke all on function public.lock_roster(uuid) from public, anon, authenticated;
+
 revoke all on function public.open_week(date) from public, anon;
 grant execute on function public.open_week(date) to authenticated;
 revoke all on function public.set_availability(uuid, uuid, text) from public, anon;
@@ -2743,12 +3192,16 @@ revoke all on all tables in schema public from anon;
 revoke all on all sequences in schema public from anon;
 
 revoke all on all tables in schema public from authenticated;
+-- profiles hold a display name and nothing a week depends on, so a user may
+-- still write their own row; guard_profile_write keeps it self-scoped.
 grant select, insert, update on public.profiles to authenticated;
-grant select, insert, update, delete on public.groups to authenticated;
-grant select, insert, update, delete on public.players to authenticated;
-grant select, insert, delete on public.invitations to authenticated;
--- The week-workflow tables are read-only for clients: every write goes through
--- a locked RPC, so no direct statement can slip past the week gate.
+-- Every other table is read-only for clients. Roster, group and invitation
+-- writes are RPC-only for the same reason as the week-workflow tables: each of
+-- them can change what a captain assignment or a freeze sees, so none of them
+-- may happen outside the lock order.
+grant select on public.groups to authenticated;
+grant select on public.players to authenticated;
+grant select on public.invitations to authenticated;
 grant select on public.weeks to authenticated;
 grant select on public.availability to authenticated;
 grant select on public.teams to authenticated;
