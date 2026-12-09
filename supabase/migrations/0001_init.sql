@@ -28,6 +28,12 @@
 
 create extension if not exists pgcrypto;
 
+-- API roles need to use public objects, but must not be able to create objects
+-- in the schema searched by SECURITY DEFINER functions.
+revoke create on schema public from public, anon, authenticated;
+grant usage on schema public to authenticated;
+
+
 -- ---------------------------------------------------------------------------
 -- Profiles (mirror of auth.users, created by trigger)
 -- ---------------------------------------------------------------------------
@@ -214,6 +220,7 @@ as $$
   select p.id
     from public.players p
    where p.user_id = auth.uid()
+     and p.active
    order by p.created_at
    limit 1;
 $$;
@@ -228,6 +235,7 @@ as $$
   select p.group_id
     from public.players p
    where p.user_id = auth.uid()
+     and p.active
    order by p.created_at
    limit 1;
 $$;
@@ -241,7 +249,9 @@ set search_path = public, pg_temp
 as $$
   select exists (
     select 1 from public.players p
-     where p.group_id = p_group_id and p.user_id = auth.uid()
+     where p.group_id = p_group_id
+       and p.user_id = auth.uid()
+       and p.active
   );
 $$;
 
@@ -268,7 +278,10 @@ stable
 security definer
 set search_path = public, pg_temp
 as $$
-  select w.group_id from public.weeks w where w.id = p_week_id;
+  select w.group_id
+    from public.weeks w
+   where w.id = p_week_id
+     and public.is_group_member(w.group_id);
 $$;
 
 create or replace function public.player_group_id(p_player_id uuid)
@@ -278,7 +291,10 @@ stable
 security definer
 set search_path = public, pg_temp
 as $$
-  select p.group_id from public.players p where p.id = p_player_id;
+  select p.group_id
+    from public.players p
+   where p.id = p_player_id
+     and public.is_group_member(p.group_id);
 $$;
 
 create or replace function public.team_week_id(p_team_id uuid)
@@ -288,7 +304,11 @@ stable
 security definer
 set search_path = public, pg_temp
 as $$
-  select t.week_id from public.teams t where t.id = p_team_id;
+  select t.week_id
+    from public.teams t
+    join public.weeks w on w.id = t.week_id
+   where t.id = p_team_id
+     and public.is_group_member(w.group_id);
 $$;
 
 create or replace function public.team_group_id(p_team_id uuid)
@@ -301,7 +321,8 @@ as $$
   select w.group_id
     from public.teams t
     join public.weeks w on w.id = t.week_id
-   where t.id = p_team_id;
+   where t.id = p_team_id
+     and public.is_group_member(w.group_id);
 $$;
 
 create or replace function public.is_week_captain(p_week_id uuid)
@@ -357,7 +378,8 @@ as $$
   select coalesce(
     (select w.status in ('poll_open', 'captains_set')
        from public.weeks w
-      where w.id = p_week_id),
+      where w.id = p_week_id
+        and public.is_group_member(w.group_id)),
     false
   );
 $$;
@@ -378,7 +400,8 @@ as $$
    where a.week_id = p_week_id
      and a.status = 'in'
      and p.active
-     and p.group_id = w.group_id;
+     and p.group_id = w.group_id
+     and public.is_group_member(w.group_id);
 $$;
 
 -- Serialise a group's roster writes, then gate its mutable weeks.
@@ -455,16 +478,18 @@ $$;
 -- Every write path in this file takes locks in this order and never in the
 -- reverse one, so no wait-for cycle can form:
 --
---   1. turfxi:user:<uid>      create_group (one group per account)
---   2. turfxi:invite:<code>   join_group redemption, revoke_invitation
---   3. turfxi:group:<id>      lock_roster, rename_group, delete_group
---   4. turfxi:week:<id>       the week gate, always ascending by week id
+--   1. turfxi:user:<uid>      create_group / join_group (one group per account)
+--   2. turfxi:group:<id>      roster, group, invitation and poll-opening writes
+--   3. turfxi:invite:<code>   join_group redemption / revoke_invitation
+--   4. turfxi:week:<id>       week gates, always ascending by week id
 --   5. row locks              weeks -> teams -> team_members ->
 --                             availability -> matches -> players
 --
 -- A single-week RPC holds exactly one week gate and never waits for a second.
 -- Roster RPCs take the group lock and then every mutable week gate of that
 -- group through lock_roster(), ascending by id, so two of them cannot cross.
+-- Invitation redemption/revocation take group before invite; this lets group
+-- deletion serialize with both without a row-lock/advisory-lock inversion.
 -- Guard triggers never take an advisory lock: PostgreSQL has already locked the
 -- target row before a BEFORE trigger runs, which would invert this order.
 -- ---------------------------------------------------------------------------
@@ -1033,7 +1058,7 @@ begin
     return 'Only active players marked IN can be fielded.';
   end if;
 
-  select min(t.id) into v_first
+  select (array_agg(t.id order by t.id))[1] into v_first
     from public.teams t
    where t.week_id = p_week_id;
 
@@ -1655,13 +1680,14 @@ begin
     raise exception 'You must be signed in.';
   end if;
 
-  if p_role not in ('captain', 'player', 'scorer') then
+  if p_role is null or p_role not in ('captain', 'player', 'scorer') then
     raise exception 'Invitations cannot grant admin access.';
   end if;
 
   select p.group_id into v_group
     from public.players p
    where p.user_id = v_uid
+     and p.active
    order by p.created_at
    limit 1;
 
@@ -1669,12 +1695,14 @@ begin
     raise exception 'Join a group first.';
   end if;
 
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
+
   if not public.is_group_admin(v_group) then
     raise exception 'Only the group admin can create invitations.';
   end if;
 
   loop
-    v_code := upper(substr(encode(gen_random_bytes(6), 'hex'), 1, 6));
+    v_code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6));
     exit when not exists (select 1 from public.invitations i where i.code = v_code);
   end loop;
 
@@ -1695,6 +1723,7 @@ as $$
 declare
   v_uid uuid := auth.uid();
   v_code text := upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g'));
+  v_group uuid;
   v_inv public.invitations;
   v_player uuid;
   v_display text;
@@ -1707,7 +1736,18 @@ begin
     raise exception 'Enter the invitation code.';
   end if;
 
-  -- Serialise redemption per code so one invitation cannot be used twice.
+  -- Lock order is user -> group -> invitation. The first lookup is read-only;
+  -- after the locks, the invitation is re-read and row-locked.
+  select i.group_id into v_group
+    from public.invitations i
+   where i.code = v_code;
+
+  if v_group is null then
+    raise exception 'That invitation code is not valid.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:user:' || v_uid::text));
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
   perform pg_advisory_xact_lock(hashtext('turfxi:invite:' || v_code));
 
   select * into v_inv
@@ -1715,13 +1755,7 @@ begin
    where i.code = v_code
    for update;
 
-  -- Then the group lock, so the new membership cannot land in the middle of a
-  -- roster change or a freeze for that group.
-  if v_inv.id is not null then
-    perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_inv.group_id::text));
-  end if;
-
-  if v_inv.id is null then
+  if v_inv.id is null or v_inv.group_id <> v_group then
     raise exception 'That invitation code is not valid.';
   end if;
 
@@ -1805,6 +1839,10 @@ begin
   -- the membership change is still serialised with every other roster write.
   perform public.lock_roster(v_group);
 
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can add players.';
+  end if;
+
   insert into public.players (group_id, user_id, name, role)
   values (v_group, null, v_name, 'player')
   returning id into v_player;
@@ -1877,10 +1915,10 @@ begin
   v_is_admin := public.is_group_admin(v_group);
 
   if not v_is_admin then
-    if p_role is distinct from v_role then
+    if p_role is not null and p_role <> v_role then
       raise exception 'Only the group admin can change roles.';
     end if;
-    if p_active is distinct from v_active then
+    if p_active is not null and p_active <> v_active then
       raise exception 'Only the group admin can activate or deactivate players.';
     end if;
   end if;
@@ -2090,6 +2128,10 @@ begin
 
   perform public.lock_roster(v_group);
 
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can rename the group.';
+  end if;
+
   update public.groups set name = v_name where id = v_group;
 end;
 $$;
@@ -2126,6 +2168,10 @@ begin
   -- them all, so it must not overlap a freeze or a result save that is
   -- mid-flight.
   perform public.lock_group_history(v_group);
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can delete the group.';
+  end if;
 
   if exists (select 1 from public.matches m where m.group_id = v_group) then
     raise exception 'This group has match history and cannot be deleted.';
@@ -2175,13 +2221,22 @@ begin
     raise exception 'Invitation not found.';
   end if;
 
+  -- Same order as join_group and delete_group: group gate before invite gate.
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
+  perform pg_advisory_xact_lock(hashtext('turfxi:invite:' || v_code));
+
+  select i.group_id, i.code into v_group, v_code
+    from public.invitations i
+   where i.id = p_invitation_id
+   for update;
+
+  if v_group is null then
+    raise exception 'Invitation not found.';
+  end if;
+
   if not public.is_group_admin(v_group) then
     raise exception 'Only the group admin can revoke invitations.';
   end if;
-
-  -- Same key join_group uses, so a revocation cannot interleave with a
-  -- redemption that is already in flight.
-  perform pg_advisory_xact_lock(hashtext('turfxi:invite:' || v_code));
 
   delete from public.invitations where id = p_invitation_id;
 end;
@@ -2288,11 +2343,16 @@ begin
   -- Exactly one captain pair per group: the new pair takes the role and any
   -- earlier captain (a reassignment) is demoted in the same statement.
   update public.players p
-     set role = case when p.id = any (v_ids) then 'captain' else 'player' end
+     set role = case
+       when p.id = any (v_ids) and p.role = 'admin' then 'admin'
+       when p.id = any (v_ids) then 'captain'
+       when p.role = 'captain' then 'player'
+       else p.role
+     end
    where p.group_id = v_group
      and (p.id = any (v_ids) or p.role = 'captain');
 
-  select array_agg(public.team_name_for(p.name) order by p.name) into v_names
+  select array_agg(public.team_name_for(p.name) order by p.id) into v_names
     from public.players p
    where p.id = any (v_ids);
 
@@ -2301,7 +2361,7 @@ begin
   end if;
 
   if v_names[1] = v_names[2] then
-    select array_agg(p.name || '''s XI' order by p.name) into v_names
+    select array_agg(p.name || '''s XI' order by p.id) into v_names
       from public.players p
      where p.id = any (v_ids);
   end if;
@@ -2391,6 +2451,7 @@ begin
   update public.players p
      set role = 'player'
    where p.group_id = v_group
+     and p.role = 'captain'
      and p.id in (
        select t.captain_player_id
          from public.teams t
@@ -2419,6 +2480,7 @@ declare
   v_a integer;
   v_b integer;
   v_team record;
+  v_team_ids uuid[];
   v_reason text;
 begin
   if v_uid is null then
@@ -2525,11 +2587,13 @@ begin
   end if;
 
   -- Confirming must never create a second match for the week.
-  insert into public.matches (group_id, week_id, team_a_id, team_b_id)
-  select v_group, p_week_id, min(t.id), max(t.id)
+  select array_agg(t.id order by t.id) into v_team_ids
     from public.teams t
    where t.week_id = p_week_id
-  having count(*) = 2
+  having count(*) = 2;
+
+  insert into public.matches (group_id, week_id, team_a_id, team_b_id)
+  values (v_group, p_week_id, v_team_ids[1], v_team_ids[2])
   on conflict (week_id) do nothing;
 
   -- The freeze comes last: the guard validates the confirmed state.
@@ -2695,10 +2759,16 @@ begin
     raise exception 'You must be signed in.';
   end if;
 
+  if p_week_start is null then
+    raise exception 'Choose a week start date.';
+  end if;
+
   v_group := public.current_group_id();
   if v_group is null then
     raise exception 'You have not joined a group yet.';
   end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
 
   if not public.is_group_admin(v_group) then
     raise exception 'Only the group admin can open the poll.';
@@ -2749,7 +2819,7 @@ begin
     raise exception 'You must be signed in.';
   end if;
 
-  if p_status not in ('in', 'out', 'maybe') then
+  if p_status is null or p_status not in ('in', 'out', 'maybe') then
     raise exception 'Unknown availability status.';
   end if;
 
@@ -2776,7 +2846,7 @@ begin
     raise exception 'You can only change your own availability.';
   end if;
 
-  select p.group_id, p.is_active into v_player_group, v_player_active
+  select p.group_id, p.active into v_player_group, v_player_active
     from public.players p
    where p.id = p_player_id;
 
@@ -2818,11 +2888,11 @@ begin
     raise exception 'You must be signed in.';
   end if;
 
-  if p_action not in ('keep', 'remove') then
+  if p_action is null or p_action not in ('keep', 'remove') then
     raise exception 'Unknown review action.';
   end if;
 
-  select a.week_id, a.player_id, a.flagged into v_week, v_player, v_flagged
+  select a.week_id into v_week
     from public.availability a
    where a.id = p_availability_id;
 
@@ -2831,6 +2901,17 @@ begin
   end if;
 
   perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  -- Re-read after the gate. A second review may have cleared the flag while
+  -- this call was waiting.
+  select a.week_id, a.player_id, a.flagged
+    into v_week, v_player, v_flagged
+    from public.availability a
+   where a.id = p_availability_id;
+
+  if v_week is null then
+    raise exception 'Review item not found.';
+  end if;
 
   select w.group_id, w.status into v_group, v_status
     from public.weeks w
@@ -2841,7 +2922,7 @@ begin
   end if;
 
   if not public.is_group_admin(v_group) and not public.is_week_scorer(v_week) then
-    raise exception 'Only the admin can review availability.';
+    raise exception 'Only the admin or assigned scorer can review availability.';
   end if;
 
   if not v_flagged then
@@ -2916,7 +2997,7 @@ begin
     raise exception 'Teams are confirmed and locked for this week.';
   end if;
 
-  select p.group_id, p.is_active into v_player_group, v_player_active
+  select p.group_id, p.active into v_player_group, v_player_active
     from public.players p
    where p.id = p_player_id;
 
@@ -3074,6 +3155,7 @@ declare
   v_group uuid;
   v_status text;
   v_scorer_group uuid;
+  v_scorer_active boolean;
 begin
   if auth.uid() is null then
     raise exception 'You must be signed in.';
@@ -3085,6 +3167,15 @@ begin
   end if;
 
   perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  -- The match may have been replaced while this call waited for the gate.
+  select m.week_id into v_week
+    from public.matches m
+   where m.id = p_match_id;
+
+  if v_week is null then
+    raise exception 'Match not found.';
+  end if;
 
   select w.group_id, w.status into v_group, v_status
     from public.weeks w
@@ -3103,16 +3194,27 @@ begin
   end if;
 
   if p_player_id is not null then
-    select p.group_id into v_scorer_group from public.players p where p.id = p_player_id;
+    select p.group_id, p.active
+      into v_scorer_group, v_scorer_active
+      from public.players p
+     where p.id = p_player_id;
 
     if v_scorer_group is null or v_scorer_group <> v_group then
       raise exception 'The scorer must be a player in this group.';
+    end if;
+
+    if not v_scorer_active then
+      raise exception 'The scorer must be an active player.';
     end if;
   end if;
 
   update public.matches
      set scorer_player_id = p_player_id
    where id = p_match_id;
+
+  if not found then
+    raise exception 'Match not found.';
+  end if;
 end;
 $$;
 
@@ -3212,8 +3314,9 @@ revoke all on function public.guard_invitation_write() from public, anon, authen
 -- Table privileges: nothing for anon, only the verbs the app uses for
 -- authenticated. RLS still filters every row on top of this.
 -- ---------------------------------------------------------------------------
-revoke all on all tables in schema public from anon;
-revoke all on all sequences in schema public from anon;
+revoke all on all tables in schema public from public, anon;
+revoke all on all sequences in schema public from public, anon;
+revoke all on all functions in schema public from public, anon;
 
 revoke all on all tables in schema public from authenticated;
 -- profiles hold a display name and nothing a week depends on, so a user may
