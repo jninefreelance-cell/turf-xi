@@ -410,6 +410,35 @@ begin
 end;
 $$;
 
+-- The same gate for a write that touches every week of a group, including the
+-- frozen and completed ones: deleting the group cascades through all of them,
+-- so it must not overlap a freeze or a result save that is mid-flight.
+create or replace function public.lock_group_history(p_group_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_week uuid;
+begin
+  if p_group_id is null then
+    return;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || p_group_id::text));
+
+  for v_week in
+    select w.id
+      from public.weeks w
+     where w.group_id = p_group_id
+     order by w.id
+  loop
+    perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+  end loop;
+end;
+$$;
+
 -- Team names come from the captain's name.
 create or replace function public.team_name_for(p_name text)
 returns text
@@ -2059,7 +2088,7 @@ begin
     raise exception 'Group names must be 2 to 60 characters.';
   end if;
 
-  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
+  perform public.lock_roster(v_group);
 
   update public.groups set name = v_name where id = v_group;
 end;
@@ -2078,7 +2107,6 @@ as $$
 declare
   v_uid uuid := auth.uid();
   v_group uuid;
-  v_week uuid;
 begin
   if v_uid is null then
     raise exception 'You must be signed in.';
@@ -2094,15 +2122,10 @@ begin
     raise exception 'Only the group admin can delete the group.';
   end if;
 
-  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
-
   -- Every week of the group, not only the mutable ones: the cascade removes
-  -- them all, so it must not overlap a freeze that is mid-flight.
-  for v_week in
-    select w.id from public.weeks w where w.group_id = v_group order by w.id
-  loop
-    perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
-  end loop;
+  -- them all, so it must not overlap a freeze or a result save that is
+  -- mid-flight.
+  perform public.lock_group_history(v_group);
 
   if exists (select 1 from public.matches m where m.group_id = v_group) then
     raise exception 'This group has match history and cannot be deleted.';
@@ -3107,6 +3130,7 @@ grant execute on function public.revoke_invitation(uuid) to authenticated;
 -- Internal helper: it takes the gates of a whole group's weeks, so it must not
 -- be callable as an RPC or a client could block that group's workflow.
 revoke all on function public.lock_roster(uuid) from public, anon, authenticated;
+revoke all on function public.lock_group_history(uuid) from public, anon, authenticated;
 
 revoke all on function public.open_week(date) from public, anon;
 grant execute on function public.open_week(date) to authenticated;

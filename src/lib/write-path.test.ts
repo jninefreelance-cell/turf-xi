@@ -327,7 +327,7 @@ describe('locked write path: roster, group and invitation writes', () => {
   it('gates every roster mutation before it writes or re-reads a row', () => {
     for (const name of ROSTER_RPCS) {
       const body = fnBlock(name);
-      const gate = body.indexOf('public.lock_roster(');
+      const gate = body.search(/public\.lock_(roster|group_history)\(/);
       expect(gate, `${name}() takes no group/week gate`).toBeGreaterThan(-1);
 
       const write = body.search(/\n\s*(insert into|update public\.|delete from)/);
@@ -348,7 +348,9 @@ describe('locked write path: roster, group and invitation writes', () => {
       const body = fnBlock(name);
       expect(body, `${name}() must be SECURITY DEFINER`).toContain('security definer');
       expect(body, `${name}() must pin search_path`).toContain('set search_path = public, pg_temp');
-      expect(body, `${name}() must require a signed-in user`).toContain('auth.uid() is null');
+      expect(body, `${name}() must require a signed-in user`).toMatch(
+        /if (auth\.uid\(\)|v_uid) is null then/,
+      );
       const checks =
         body.match(/public\.(is_group_admin|current_group_id|current_player_id)\(/g) ?? [];
       expect(checks.length, `${name}() checks no role or membership`).toBeGreaterThan(0);
