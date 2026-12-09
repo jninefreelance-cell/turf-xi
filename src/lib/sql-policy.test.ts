@@ -158,11 +158,26 @@ describe('privilege hardening', () => {
   it('resets and re-grants only the verbs the app uses for authenticated', () => {
     expect(sql).toContain('revoke all on all tables in schema public from authenticated;');
     expect(sql).toContain('grant select, insert, update on public.profiles to authenticated;');
-    expect(sql).toContain('grant select, insert, delete on public.invitations to authenticated;');
+    expect(sql).toContain('grant select on public.groups to authenticated;');
+    expect(sql).toContain('grant select on public.players to authenticated;');
+    expect(sql).toContain('grant select on public.invitations to authenticated;');
     expect(sql).toContain('grant select on public.availability to authenticated;');
     expect(sql).toContain('grant select on public.weeks to authenticated;');
-    // Invitations are never updatable, matches are never inserted by the app.
-    expect(sql).not.toContain('grant select, insert, update, delete on public.invitations');
+    // Only profiles are writable by clients; every other table is RPC-only.
+    for (const table of [
+      'groups',
+      'players',
+      'invitations',
+      'weeks',
+      'availability',
+      'teams',
+      'team_members',
+      'matches',
+    ]) {
+      expect(sql, `${table} must not be writable by clients`).not.toMatch(
+        new RegExp(`grant [a-z, ]*(insert|update|delete)[a-z, ]* on public\\.${table} to`),
+      );
+    }
   });
 
   it('keeps every workflow RPC away from public and anon', () => {
