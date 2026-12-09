@@ -327,6 +327,21 @@ describe('locked write path: roster, group and invitation writes', () => {
   it('gates every roster mutation before it writes or re-reads a row', () => {
     for (const name of ROSTER_RPCS) {
       const body = fnBlock(name);
+
+      // An invitation row feeds no week workflow, so revocation is gated on the
+      // code that join_group redeems under, not on the group's weeks.
+      if (name === 'revoke_invitation') {
+        expect(body, 'revoke_invitation() must not take the roster gate').not.toMatch(
+          /public\.lock_(roster|group_history)\(/,
+        );
+        const inviteGate = body.search(/hashtext\('turfxi:invite:'/);
+        expect(inviteGate, 'revoke_invitation() takes no invite gate').toBeGreaterThan(-1);
+        expect(inviteGate, 'revoke_invitation() deletes before taking its gate').toBeLessThan(
+          body.search(/\n\s*delete from/),
+        );
+        continue;
+      }
+
       const gate = body.search(/public\.lock_(roster|group_history)\(/);
       expect(gate, `${name}() takes no group/week gate`).toBeGreaterThan(-1);
 
