@@ -39,6 +39,22 @@ function cacheControl(pathname) {
   return 'public, max-age=86400';
 }
 
+/**
+ * Runtime Supabase configuration for the browser. Vite inlines VITE_* values at
+ * build time, and the image is built without the deployment's environment, so
+ * the bundle alone cannot know the project. This endpoint hands the config to
+ * the page at request time instead. The anon key is a public client key: RLS on
+ * every table is what protects the data, not the key's secrecy.
+ */
+function runtimeConfigScript() {
+  const config = {
+    url: (process.env.VITE_SUPABASE_URL || '').trim(),
+    anonKey: (process.env.VITE_SUPABASE_ANON_KEY || '').trim(),
+  };
+  const payload = JSON.stringify(config).replace(/</g, '\\u003c');
+  return `window.__TURFXI_ENV__ = ${payload};\n`;
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = decodeURIComponent(url.pathname);
@@ -52,6 +68,17 @@ const server = createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { allow: 'GET, HEAD' });
     res.end('Method Not Allowed');
+    return;
+  }
+
+  if (pathname === '/config.js') {
+    res.writeHead(200, {
+      'content-type': 'text/javascript; charset=utf-8',
+      'cache-control': 'no-store, must-revalidate',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'same-origin',
+    });
+    res.end(req.method === 'HEAD' ? undefined : runtimeConfigScript());
     return;
   }
 

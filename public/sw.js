@@ -1,5 +1,5 @@
-/* TURF XI service worker — offline shell, always-fresh API data. */
-const CACHE = 'turfxi-v1';
+/* TURF XI service worker — offline shell, always-fresh config and API data. */
+const CACHE = 'turfxi-v2';
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -29,8 +29,13 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   // Never serve Supabase auth/database traffic from the cache.
   if (url.pathname.startsWith('/auth/') || url.pathname.startsWith('/rest/')) return;
+  // The runtime config and the health probe belong to one deployment; a stale
+  // copy would point the app at the wrong project or the wrong build.
+  if (url.pathname === '/config.js' || url.pathname === '/healthz') return;
 
-  if (request.mode === 'navigate') {
+  // Shell requests go to the network first so a new deployment is picked up on
+  // the next load; the cached shell is only the offline fallback.
+  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(
       fetch(request)
         .then((response) => {
