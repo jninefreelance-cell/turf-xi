@@ -227,7 +227,12 @@ export default function Admin() {
                   {player.active ? '' : ' · inactive'}
                 </div>
               </div>
-              {isAdmin ? (
+              {/*
+                update_player() refuses any role but 'player' for a roster-only
+                entry, so the role picker is only offered for a player who has a
+                login. Guests keep the read-only badge.
+              */}
+              {isAdmin && player.userId ? (
                 <div className="row" style={{ gap: 6 }}>
                   <Select
                     value={player.role}

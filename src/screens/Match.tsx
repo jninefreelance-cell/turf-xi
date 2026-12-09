@@ -141,7 +141,12 @@ export default function Match() {
         </div>
       </Card>
 
-      {isAdmin ? (
+      {/*
+        assign_scorer() rejects a completed week, so the picker is only offered
+        while the match can still change. The saved-result card below already
+        shows who scored.
+      */}
+      {isAdmin && match.status !== 'completed' ? (
         <Card>
           <CardHead title="Scorer" sub="The assigned scorer records the result." />
           <Field label="Assigned scorer">
