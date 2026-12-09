@@ -925,7 +925,7 @@ describe('direct update bypass guards', () => {
     // assignScorer still updates the scorer column directly, so the guard must
     // keep permitting that until the match is completed.
     expect(adapterSource).toContain(".from('matches')");
-    expect(adapterSource).toContain('scorer_player_id: playerId');
+    expect(adapterSource).toContain("client.rpc('assign_scorer'");
   });
 
   it('only accepts a real JSON result object as a stored result', () => {
