@@ -1476,143 +1476,56 @@ create policy weeks_select on public.weeks
   for select to authenticated
   using (public.is_group_member(group_id));
 
+-- Weeks are written only by the workflow RPCs (open_week, assign_captains,
+-- clear_captains, freeze_week, save_match_result). There is deliberately no
+-- client write policy and no INSERT/UPDATE/DELETE grant: a direct status change
+-- could not take the week gate, so it could interleave with a freeze.
 drop policy if exists weeks_insert on public.weeks;
-create policy weeks_insert on public.weeks
-  for insert to authenticated
-  with check (public.is_group_admin(group_id) and status = 'poll_open');
-
 drop policy if exists weeks_update on public.weeks;
-create policy weeks_update on public.weeks
-  for update to authenticated
-  using (public.is_group_admin(group_id) or public.is_week_scorer(id))
-  with check (public.is_group_admin(group_id) or public.is_week_scorer(id));
-
 drop policy if exists weeks_delete on public.weeks;
-create policy weeks_delete on public.weeks
-  for delete to authenticated
-  using (public.is_group_admin(group_id));
 
 drop policy if exists availability_select on public.availability;
 create policy availability_select on public.availability
   for select to authenticated
   using (public.is_group_member(public.week_group_id(week_id)));
 
+-- Votes are written only by set_availability / resolve_availability_review, both
+-- of which hold the week gate. A direct upsert could not, and would be the
+-- phantom-insert hole a freeze cannot close with row locks.
 drop policy if exists availability_write on public.availability;
-create policy availability_write on public.availability
-  for insert to authenticated
-  with check (
-    public.is_group_member(public.week_group_id(week_id))
-    and public.week_is_editable(week_id)
-    and (player_id = public.current_player_id() or public.is_group_admin(public.week_group_id(week_id)))
-  );
-
 drop policy if exists availability_update on public.availability;
-create policy availability_update on public.availability
-  for update to authenticated
-  using (
-    public.is_group_member(public.week_group_id(week_id))
-    and public.week_is_editable(week_id)
-    and (player_id = public.current_player_id() or public.is_group_admin(public.week_group_id(week_id)))
-  )
-  with check (
-    public.is_group_member(public.week_group_id(week_id))
-    and public.week_is_editable(week_id)
-    and (player_id = public.current_player_id() or public.is_group_admin(public.week_group_id(week_id)))
-  );
 
 drop policy if exists teams_select on public.teams;
 create policy teams_select on public.teams
   for select to authenticated
   using (public.is_group_member(public.team_group_id(id)));
 
+-- Teams are created and removed only by assign_captains / clear_captains, which
+-- hold the week gate before touching any row.
 drop policy if exists teams_insert on public.teams;
-create policy teams_insert on public.teams
-  for insert to authenticated
-  with check (
-    public.week_is_editable(week_id)
-    and public.is_group_admin(public.week_group_id(week_id))
-  );
-
 drop policy if exists teams_update on public.teams;
-create policy teams_update on public.teams
-  for update to authenticated
-  using (
-    public.week_is_editable(week_id)
-    and (public.is_group_admin(public.week_group_id(week_id)) or public.is_team_captain(id))
-  )
-  with check (
-    public.week_is_editable(week_id)
-    and (public.is_group_admin(public.week_group_id(week_id)) or public.is_team_captain(id))
-  );
-
 drop policy if exists teams_delete on public.teams;
-create policy teams_delete on public.teams
-  for delete to authenticated
-  using (
-    public.week_is_editable(week_id)
-    and public.is_group_admin(public.week_group_id(week_id))
-  );
 
 drop policy if exists team_members_select on public.team_members;
 create policy team_members_select on public.team_members
   for select to authenticated
   using (public.is_group_member(public.team_group_id(team_id)));
 
+-- Squad edits go through add_team_member / remove_team_member /
+-- set_team_substitute, each of which holds the week gate before writing.
 drop policy if exists team_members_insert on public.team_members;
-create policy team_members_insert on public.team_members
-  for insert to authenticated
-  with check (
-    public.week_is_editable(public.team_week_id(team_id))
-    and (
-      public.is_group_admin(public.team_group_id(team_id))
-      or public.is_team_captain(team_id)
-    )
-  );
-
 drop policy if exists team_members_update on public.team_members;
-create policy team_members_update on public.team_members
-  for update to authenticated
-  using (
-    public.week_is_editable(public.team_week_id(team_id))
-    and (
-      public.is_group_admin(public.team_group_id(team_id))
-      or public.is_team_captain(team_id)
-    )
-  )
-  with check (
-    public.week_is_editable(public.team_week_id(team_id))
-    and (
-      public.is_group_admin(public.team_group_id(team_id))
-      or public.is_team_captain(team_id)
-    )
-  );
-
 drop policy if exists team_members_delete on public.team_members;
-create policy team_members_delete on public.team_members
-  for delete to authenticated
-  using (
-    public.week_is_editable(public.team_week_id(team_id))
-    and (
-      public.is_group_admin(public.team_group_id(team_id))
-      or public.is_team_captain(team_id)
-    )
-  );
 
 drop policy if exists matches_select on public.matches;
 create policy matches_select on public.matches
   for select to authenticated
   using (public.is_group_member(group_id));
 
+-- Matches are created by freeze_week, completed by save_match_result and have
+-- their scorer set by assign_scorer. All three hold the week gate.
 drop policy if exists matches_insert on public.matches;
-create policy matches_insert on public.matches
-  for insert to authenticated
-  with check (public.is_group_admin(group_id));
-
 drop policy if exists matches_update on public.matches;
-create policy matches_update on public.matches
-  for update to authenticated
-  using (public.is_group_admin(group_id) or public.is_week_scorer(week_id))
-  with check (public.is_group_admin(group_id) or public.is_week_scorer(week_id));
 
 -- ---------------------------------------------------------------------------
 -- Workflow RPCs
