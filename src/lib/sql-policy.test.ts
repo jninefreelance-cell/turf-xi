@@ -313,7 +313,7 @@ describe('availability rules', () => {
   });
 
   it('blocks writes after the week is frozen, in RLS and in the trigger', () => {
-    expect(fn('set_availability')).toContain("if v_status not in ('poll_open', 'captains_set') then");
+    expect(fn('set_availability')).toContain("if v_status in ('frozen', 'completed') then");
     const body = fn('guard_availability_write');
     expect(body).toContain("if v_status not in ('poll_open', 'captains_set') then");
     expect(body).toContain('Availability is frozen for this week.');
@@ -370,7 +370,7 @@ describe('team selection', () => {
     const body = fn('guard_team_member_write');
     expect(body).toContain('public.is_group_admin(v_group)');
     expect(body).toContain('public.is_team_captain(v_team)');
-    expect(fn('add_team_member')).toContain('public.is_team_captain(v_team)');
+    expect(fn('add_team_member')).toContain('public.is_team_captain(p_team_id)');
     expect(fn('remove_team_member')).toContain('public.is_team_captain(v_team)');
   });
 
