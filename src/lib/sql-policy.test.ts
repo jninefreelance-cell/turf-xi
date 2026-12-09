@@ -575,17 +575,21 @@ describe('group, invitation and membership escalation', () => {
     expect(body).toContain('You already belong to a group.');
   });
 
-  it('refuses admin invitations in the RPC, the policy and the trigger', () => {
+  it('refuses admin invitations in the RPC, the trigger and the table constraint', () => {
     expect(fn('create_invitation')).toContain('Invitations cannot grant admin access.');
-    expect(policy('invitations_insert')).toContain("role <> 'admin'");
+    // The insert policy is gone: create_invitation() is the only way in.
+    expect(sql).not.toContain('create policy invitations_insert');
     expect(fn('guard_invitation_write')).toContain('Invitations cannot grant admin access.');
     expect(table('invitations')).toContain("check (role in ('captain', 'player', 'scorer'))");
   });
 
   it('limits invitation management to the group admin', () => {
-    expect(policy('invitations_insert')).toContain('public.is_group_admin(group_id)');
+    expect(fn('create_invitation')).toContain('public.is_group_admin(v_group)');
     expect(policy('invitations_select')).toContain('public.is_group_admin(group_id)');
-    expect(policy('invitations_delete')).toContain('public.is_group_admin(group_id)');
+    // Creation and deletion are RPC-only, so the check lives in the functions.
+    expect(sql).not.toContain('create policy invitations_insert');
+    expect(sql).not.toContain('create policy invitations_delete');
+    expect(fn('revoke_invitation')).toContain('Only the group admin can revoke invitations.');
     expect(fn('guard_invitation_write')).toContain('Invitations cannot be edited.');
   });
 
@@ -605,8 +609,12 @@ describe('group, invitation and membership escalation', () => {
     const body = fn('guard_player_update');
     expect(body).toContain('if not v_admin then');
     expect(body).toContain('Only the group admin can change roles or deactivate players.');
-    expect(policy('players_insert')).toContain('public.is_group_admin(group_id) and user_id is null');
-    expect(policy('players_update')).toContain('public.is_group_admin(group_id) or user_id = auth.uid()');
+    // The table policies are gone; the same rules are enforced in update_player().
+    expect(sql).not.toContain('create policy players_update');
+    const rpc = fn('update_player');
+    expect(rpc).toContain('Only the group admin can change roles.');
+    expect(rpc).toContain('Only the group admin can activate or deactivate players.');
+    expect(rpc).toContain('You can only edit your own player row.');
   });
 
   it('keeps at least one active admin in the group', () => {
@@ -618,7 +626,15 @@ describe('group, invitation and membership escalation', () => {
     const body = fn('add_guest_player');
     expect(body).toContain('Only the group admin can add players.');
     expect(body).toContain("values (v_group, null, v_name, 'player')");
-    expect(policy('players_insert')).toContain('user_id is null');
+    expect(body).toContain('perform public.lock_roster(v_group);');
+    expect(sql).not.toContain('create policy players_insert');
+  });
+
+  it('gives a guest no role and no way to move between groups', () => {
+    expect(fn('update_player')).toContain('A guest player cannot be given a role.');
+    // group_id and user_id are not parameters of update_player().
+    expect(fn('update_player')).not.toContain('p_group_id');
+    expect(fn('update_player')).not.toContain('p_user_id');
   });
 
   it('protects profile rows from being written for another user', () => {
