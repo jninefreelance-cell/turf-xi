@@ -2200,6 +2200,480 @@ $$;
 -- ---------------------------------------------------------------------------
 -- Function privileges
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- Locked write path for the week workflow
+-- ---------------------------------------------------------------------------
+-- Every client mutation that can affect a week's workflow goes through one of
+-- these RPCs, and every one of them takes the per-week advisory lock BEFORE it
+-- reads or writes anything belonging to that week. The underlying tables are
+-- read-only for the authenticated role, so there is no second write path.
+--
+-- Why the gate rather than row locks: a row lock cannot cover a row that does
+-- not exist yet. A freeze that only locked the existing availability, teams and
+-- team_members rows would still let a concurrent INSERT pass its trigger while
+-- the freeze was uncommitted and commit afterwards, leaving a squad member in a
+-- frozen week (a phantom). Taking the gate first means a competing mutation
+-- either commits before the freeze began or waits for it, then re-reads the
+-- week status and is rejected as frozen.
+--
+-- Lock order for every caller: week gate -> weeks -> teams -> team_members ->
+-- availability -> matches. The gate is always the first lock, so no transaction
+-- waits for the gate while holding a row lock and the order admits no cycle.
+
+-- Open (or re-open) the poll week for the caller's group. The week row does not
+-- exist yet, so there is no week id to key the gate on; a group+date key
+-- serialises concurrent opens instead. Nothing else ever takes that key, so it
+-- cannot invert against the week gate.
+create or replace function public.open_week(p_week_start date)
+returns public.weeks
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group uuid;
+  v_row public.weeks;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  v_group := public.current_group_id();
+  if v_group is null then
+    raise exception 'You have not joined a group yet.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can open the poll.';
+  end if;
+
+  perform pg_advisory_xact_lock(
+    hashtext('turfxi:open:' || v_group::text || ':' || p_week_start::text)
+  );
+
+  select * into v_row
+    from public.weeks w
+   where w.group_id = v_group and w.week_start = p_week_start;
+
+  if v_row.id is not null then
+    if v_row.status <> 'poll_open' then
+      raise exception 'This week has already moved past the poll.';
+    end if;
+    return v_row;
+  end if;
+
+  insert into public.weeks (group_id, week_start, status, poll_opened_at)
+  values (v_group, p_week_start, 'poll_open', now())
+  returning * into v_row;
+
+  return v_row;
+end;
+$$;
+
+-- Cast or change a vote. The gate is taken before the status is read, so a vote
+-- can never be applied to a week that is being frozen concurrently.
+create or replace function public.set_availability(
+  p_week_id uuid,
+  p_player_id uuid,
+  p_status text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group uuid;
+  v_status text;
+  v_player_group uuid;
+  v_player_active boolean;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  if p_status not in ('in', 'out', 'maybe') then
+    raise exception 'Unknown availability status.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || p_week_id::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = p_week_id;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_member(v_group) then
+    raise exception 'You are not a member of this group.';
+  end if;
+
+  if v_status in ('frozen', 'completed') then
+    raise exception 'Availability is closed for this week.';
+  end if;
+
+  -- Only the player themselves, or an admin of this group, may vote.
+  if p_player_id <> public.current_player_id() and not public.is_group_admin(v_group) then
+    raise exception 'You can only change your own availability.';
+  end if;
+
+  select p.group_id, p.is_active into v_player_group, v_player_active
+    from public.players p
+   where p.id = p_player_id;
+
+  if v_player_group is null or v_player_group <> v_group then
+    raise exception 'That player is not in this group.';
+  end if;
+
+  if not v_player_active then
+    raise exception 'That player is no longer active.';
+  end if;
+
+  insert into public.availability (week_id, player_id, status)
+  values (p_week_id, p_player_id, p_status)
+  on conflict (week_id, player_id) do update
+    set status = excluded.status;
+end;
+$$;
+
+-- Resolve an OUT-after-selection review flag: keep the player or drop them from
+-- the squad. Both branches need the gate because removing a member is a squad
+-- edit.
+create or replace function public.resolve_availability_review(
+  p_availability_id uuid,
+  p_action text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_week uuid;
+  v_player uuid;
+  v_group uuid;
+  v_status text;
+  v_flagged boolean;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  if p_action not in ('keep', 'remove') then
+    raise exception 'Unknown review action.';
+  end if;
+
+  select a.week_id, a.player_id, a.flagged into v_week, v_player, v_flagged
+    from public.availability a
+   where a.id = p_availability_id;
+
+  if v_week is null then
+    raise exception 'Review item not found.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = v_week;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_admin(v_group) and not public.is_week_scorer(v_week) then
+    raise exception 'Only the admin can review availability.';
+  end if;
+
+  if not v_flagged then
+    return;
+  end if;
+
+  if p_action = 'remove' then
+    if v_status in ('frozen', 'completed') then
+      raise exception 'The squad is confirmed and can no longer be changed.';
+    end if;
+
+    delete from public.team_members tm
+     using public.teams t
+     where tm.team_id = t.id
+       and t.week_id = v_week
+       and tm.player_id = v_player;
+  end if;
+
+  update public.availability
+     set flagged = false
+   where id = p_availability_id;
+end;
+$$;
+
+-- Add a player to a team.
+create or replace function public.add_team_member(
+  p_team_id uuid,
+  p_player_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_week uuid;
+  v_group uuid;
+  v_status text;
+  v_player_group uuid;
+  v_player_active boolean;
+  v_player_vote text;
+  v_other_team uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select t.week_id into v_week from public.teams t where t.id = p_team_id;
+  if v_week is null then
+    raise exception 'Team not found.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = v_week;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_member(v_group) then
+    raise exception 'You are not a member of this group.';
+  end if;
+
+  if not public.is_group_admin(v_group) and not public.is_team_captain(p_team_id) then
+    raise exception 'Only the team captain or the admin can change this team.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
+    raise exception 'Teams are confirmed and locked for this week.';
+  end if;
+
+  select p.group_id, p.is_active into v_player_group, v_player_active
+    from public.players p
+   where p.id = p_player_id;
+
+  if v_player_group is null or v_player_group <> v_group then
+    raise exception 'That player is not in this group.';
+  end if;
+
+  if not v_player_active then
+    raise exception 'That player is no longer active.';
+  end if;
+
+  select a.status into v_player_vote
+    from public.availability a
+   where a.week_id = v_week and a.player_id = p_player_id;
+
+  if v_player_vote is distinct from 'in' then
+    raise exception 'Only players marked IN can be selected.';
+  end if;
+
+  select t.id into v_other_team
+    from public.team_members tm
+    join public.teams t on t.id = tm.team_id
+   where t.week_id = v_week
+     and tm.player_id = p_player_id
+     and tm.team_id <> p_team_id;
+
+  if v_other_team is not null then
+    raise exception 'That player is already in the other team.';
+  end if;
+
+  insert into public.team_members (team_id, player_id, is_substitute)
+  values (p_team_id, p_player_id, false)
+  on conflict (team_id, player_id) do nothing;
+end;
+$$;
+
+-- Remove a player from a team.
+create or replace function public.remove_team_member(p_member_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_team uuid;
+  v_week uuid;
+  v_group uuid;
+  v_status text;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select tm.team_id into v_team from public.team_members tm where tm.id = p_member_id;
+  if v_team is null then
+    raise exception 'Team member not found.';
+  end if;
+
+  select t.week_id into v_week from public.teams t where t.id = v_team;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = v_week;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_member(v_group) then
+    raise exception 'You are not a member of this group.';
+  end if;
+
+  if not public.is_group_admin(v_group) and not public.is_team_captain(v_team) then
+    raise exception 'Only the team captain or the admin can change this team.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
+    raise exception 'Teams are confirmed and locked for this week.';
+  end if;
+
+  delete from public.team_members where id = p_member_id;
+end;
+$$;
+
+-- Mark a squad member as a substitute, or field them again.
+create or replace function public.set_team_substitute(
+  p_member_id uuid,
+  p_is_substitute boolean
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_team uuid;
+  v_week uuid;
+  v_group uuid;
+  v_status text;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select tm.team_id into v_team from public.team_members tm where tm.id = p_member_id;
+  if v_team is null then
+    raise exception 'Team member not found.';
+  end if;
+
+  select t.week_id into v_week from public.teams t where t.id = v_team;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = v_week;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_member(v_group) then
+    raise exception 'You are not a member of this group.';
+  end if;
+
+  if not public.is_group_admin(v_group) and not public.is_team_captain(v_team) then
+    raise exception 'Only the team captain or the admin can change this team.';
+  end if;
+
+  if v_status not in ('poll_open', 'captains_set') then
+    raise exception 'Teams are confirmed and locked for this week.';
+  end if;
+
+  update public.team_members
+     set is_substitute = p_is_substitute
+   where id = p_member_id;
+end;
+$$;
+
+-- Assign or clear the scorer for a match. Admin only: a scorer able to set the
+-- scorer column could hand scoring rights to anyone.
+create or replace function public.assign_scorer(
+  p_match_id uuid,
+  p_player_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_week uuid;
+  v_group uuid;
+  v_status text;
+  v_scorer_group uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'You must be signed in.';
+  end if;
+
+  select m.week_id into v_week from public.matches m where m.id = p_match_id;
+  if v_week is null then
+    raise exception 'Match not found.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('turfxi:week:' || v_week::text));
+
+  select w.group_id, w.status into v_group, v_status
+    from public.weeks w
+   where w.id = v_week;
+
+  if v_group is null then
+    raise exception 'Match week not found.';
+  end if;
+
+  if not public.is_group_admin(v_group) then
+    raise exception 'Only the group admin can assign the scorer.';
+  end if;
+
+  if v_status = 'completed' then
+    raise exception 'This week is already completed.';
+  end if;
+
+  if p_player_id is not null then
+    select p.group_id into v_scorer_group from public.players p where p.id = p_player_id;
+
+    if v_scorer_group is null or v_scorer_group <> v_group then
+      raise exception 'The scorer must be a player in this group.';
+    end if;
+  end if;
+
+  update public.matches
+     set scorer_player_id = p_player_id
+   where id = p_match_id;
+end;
+$$;
+
+revoke all on function public.open_week(date) from public, anon;
+grant execute on function public.open_week(date) to authenticated;
+revoke all on function public.set_availability(uuid, uuid, text) from public, anon;
+grant execute on function public.set_availability(uuid, uuid, text) to authenticated;
+revoke all on function public.resolve_availability_review(uuid, text) from public, anon;
+grant execute on function public.resolve_availability_review(uuid, text) to authenticated;
+revoke all on function public.add_team_member(uuid, uuid) from public, anon;
+grant execute on function public.add_team_member(uuid, uuid) to authenticated;
+revoke all on function public.remove_team_member(uuid) from public, anon;
+grant execute on function public.remove_team_member(uuid) to authenticated;
+revoke all on function public.set_team_substitute(uuid, boolean) from public, anon;
+grant execute on function public.set_team_substitute(uuid, boolean) to authenticated;
+revoke all on function public.assign_scorer(uuid, uuid) from public, anon;
+grant execute on function public.assign_scorer(uuid, uuid) to authenticated;
+
 revoke all on function public.create_group(text) from public, anon;
 revoke all on function public.create_invitation(text) from public, anon;
 revoke all on function public.join_group(text) from public, anon;
@@ -2273,11 +2747,13 @@ grant select, insert, update on public.profiles to authenticated;
 grant select, insert, update, delete on public.groups to authenticated;
 grant select, insert, update, delete on public.players to authenticated;
 grant select, insert, delete on public.invitations to authenticated;
-grant select, insert, update, delete on public.weeks to authenticated;
-grant select, insert, update on public.availability to authenticated;
-grant select, insert, update, delete on public.teams to authenticated;
-grant select, insert, update, delete on public.team_members to authenticated;
-grant select, insert, update on public.matches to authenticated;
+-- The week-workflow tables are read-only for clients: every write goes through
+-- a locked RPC, so no direct statement can slip past the week gate.
+grant select on public.weeks to authenticated;
+grant select on public.availability to authenticated;
+grant select on public.teams to authenticated;
+grant select on public.team_members to authenticated;
+grant select on public.matches to authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Realtime: idempotent — only tables missing from the publication are added,
