@@ -1736,8 +1736,11 @@ begin
     raise exception 'Enter the invitation code.';
   end if;
 
-  -- Lock order is user -> group -> invitation. The first lookup is read-only;
-  -- after the locks, the invitation is re-read and row-locked.
+  -- Lock order is user -> invitation -> group. The first lookup is read-only;
+  -- after the locks, the invitation is re-read and row-locked. The per-code lock
+  -- is what serialises two concurrent redemptions of the same invitation, so it
+  -- is taken before the group gate; no other path takes the invite lock, so this
+  -- cannot invert against lock_roster()'s group -> week order.
   select i.group_id into v_group
     from public.invitations i
    where i.code = v_code;
@@ -1747,8 +1750,8 @@ begin
   end if;
 
   perform pg_advisory_xact_lock(hashtext('turfxi:user:' || v_uid::text));
-  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
   perform pg_advisory_xact_lock(hashtext('turfxi:invite:' || v_code));
+  perform pg_advisory_xact_lock(hashtext('turfxi:group:' || v_group::text));
 
   select * into v_inv
     from public.invitations i
@@ -2341,14 +2344,12 @@ begin
   delete from public.teams where week_id = p_week_id;
 
   -- Exactly one captain pair per group: the new pair takes the role and any
-  -- earlier captain (a reassignment) is demoted in the same statement.
+  -- earlier captain (a reassignment) is demoted in the same statement. An admin
+  -- keeps the admin role even when they captain a side.
   update public.players p
      set role = case
-       when p.id = any (v_ids) and p.role = 'admin' then 'admin'
-       when p.id = any (v_ids) then 'captain'
-       when p.role = 'captain' then 'player'
-       else p.role
-     end
+       when p.role = 'admin' then 'admin'
+       when p.id = any (v_ids) then 'captain' else 'player' end
    where p.group_id = v_group
      and (p.id = any (v_ids) or p.role = 'captain');
 
@@ -3317,6 +3318,10 @@ revoke all on function public.guard_invitation_write() from public, anon, authen
 revoke all on all tables in schema public from public, anon;
 revoke all on all sequences in schema public from public, anon;
 revoke all on all functions in schema public from public, anon;
+-- Supabase's bootstrap grants can re-appear on a project that already shipped
+-- defaults, so the anon revoke is stated explicitly as well.
+revoke all on all tables in schema public from anon;
+revoke all on all sequences in schema public from anon;
 
 revoke all on all tables in schema public from authenticated;
 -- profiles hold a display name and nothing a week depends on, so a user may
