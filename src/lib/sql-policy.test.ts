@@ -159,7 +159,8 @@ describe('privilege hardening', () => {
     expect(sql).toContain('revoke all on all tables in schema public from authenticated;');
     expect(sql).toContain('grant select, insert, update on public.profiles to authenticated;');
     expect(sql).toContain('grant select, insert, delete on public.invitations to authenticated;');
-    expect(sql).toContain('grant select, insert, update on public.availability to authenticated;');
+    expect(sql).toContain('grant select on public.availability to authenticated;');
+    expect(sql).toContain('grant select on public.weeks to authenticated;');
     // Invitations are never updatable, matches are never inserted by the app.
     expect(sql).not.toContain('grant select, insert, update, delete on public.invitations');
   });
@@ -203,7 +204,9 @@ describe('week workflow lock ordering', () => {
     expect(fn('save_match_result')).toContain(`${LOCK}v_match.week_id::text));`);
     // No second, different week lock expression anywhere.
     const locks = sql.match(/hashtext\('turfxi:[a-z]+:'/g) ?? [];
-    expect(new Set(locks)).toEqual(new Set(["hashtext('turfxi:week:'", "hashtext('turfxi:invite:'"]));
+    expect(new Set(locks)).toEqual(
+      new Set(["hashtext('turfxi:week:'", "hashtext('turfxi:invite:'", "hashtext('turfxi:open:'"]),
+    );
   });
 
   it('acquires the lock before reading mutable week status and re-reads after', () => {
@@ -302,16 +305,15 @@ describe('captain assignment', () => {
 
 describe('availability rules', () => {
   it('lets a player edit only their own vote, admins the whole group', () => {
-    const block = policy('availability_update');
-    expect(block).toContain('player_id = public.current_player_id() or public.is_group_admin');
-    expect(block).toContain('for update to authenticated');
-    expect(block).toContain('with check');
-    expect(block.match(/with check/g)).toHaveLength(1);
-    expect(block).toContain('public.week_is_editable(week_id)');
+    // Votes are written only by set_availability, which checks the caller.
+    const body = fn('set_availability');
+    expect(body).toContain('p_player_id <> public.current_player_id()');
+    expect(body).toContain('not public.is_group_admin(v_group)');
+    expect(sql).not.toContain('create policy availability_update');
   });
 
   it('blocks writes after the week is frozen, in RLS and in the trigger', () => {
-    expect(policy('availability_write')).toContain('public.week_is_editable(week_id)');
+    expect(fn('set_availability')).toContain("if v_status not in ('poll_open', 'captains_set') then");
     const body = fn('guard_availability_write');
     expect(body).toContain("if v_status not in ('poll_open', 'captains_set') then");
     expect(body).toContain('Availability is frozen for this week.');
@@ -368,8 +370,8 @@ describe('team selection', () => {
     const body = fn('guard_team_member_write');
     expect(body).toContain('public.is_group_admin(v_group)');
     expect(body).toContain('public.is_team_captain(v_team)');
-    expect(policy('team_members_insert')).toContain('public.is_team_captain(team_id)');
-    expect(policy('teams_update')).toContain('public.is_team_captain(id)');
+    expect(fn('add_team_member')).toContain('public.is_team_captain(v_team)');
+    expect(fn('remove_team_member')).toContain('public.is_team_captain(v_team)');
   });
 
   it('blocks team edits after the freeze for insert, update and delete', () => {
@@ -435,7 +437,7 @@ describe('match and scoring permissions', () => {
     const body = fn('save_match_result');
     expect(body).toContain('Only the assigned scorer or the admin can save this result.');
     expect(body).toContain('p.id = v_match.scorer_player_id and p.user_id = v_uid');
-    expect(policy('matches_update')).toContain('public.is_week_scorer(week_id)');
+    expect(sql).not.toContain('create policy matches_update');
   });
 
   it('stops the scorer changing group, week, teams or scorer', () => {
@@ -456,8 +458,8 @@ describe('match and scoring permissions', () => {
     expect(body).toContain('The result does not match the confirmed teams.');
     expect(body).toContain("set status = 'completed', completed_at = now()");
     expect(body).toContain("if v_match.status = 'completed' or v_week_status = 'completed' then");
-    // The old app flow updated the week row directly; it must stay allowed.
-    expect(policy('weeks_update')).toContain('public.is_week_scorer(id)');
+    // The old app flow updated the week row directly; the RPC replaced it.
+    expect(sql).not.toContain('create policy weeks_update');
   });
 });
 
@@ -466,7 +468,8 @@ describe('week status transitions', () => {
     const body = fn('guard_week_update');
     expect(body).toContain("if new.status <> 'poll_open' then");
     expect(body).toContain('Only the group admin can open a poll.');
-    expect(policy('weeks_insert')).toContain("status = 'poll_open'");
+    expect(fn('open_week')).toContain("'poll_open'");
+    expect(sql).not.toContain('create policy weeks_insert');
   });
 
   it('prevents reopening a completed week and moving a week elsewhere', () => {
@@ -559,8 +562,8 @@ describe('direct status updates cannot skip workflow validation', () => {
 
   it('still rejects ordinary users and keeps the RLS gate on weeks', () => {
     expect(guard()).toContain("raise exception 'Only the group admin can change this week.'");
-    expect(policy('weeks_update')).toContain('public.is_group_admin');
-    expect(policy('weeks_update')).toContain('public.is_week_scorer(id)');
+    // Weeks have no client write policy at all any more.
+    expect(sql).not.toContain('create policy weeks_update');
   });
 });
 
@@ -672,7 +675,7 @@ describe('RLS coverage', () => {
   it('pairs USING with WITH CHECK on every update policy', () => {
     const updates = sql.match(/create policy [\s\S]*?;/g) ?? [];
     const updatePolicies = updates.filter((block) => block.includes('for update'));
-    expect(updatePolicies.length).toBeGreaterThanOrEqual(6);
+    expect(updatePolicies.length).toBeGreaterThanOrEqual(3);
     for (const block of updatePolicies) {
       expect(block).toContain('using (');
       expect(block).toContain('with check (');
@@ -681,7 +684,7 @@ describe('RLS coverage', () => {
 
   it('restricts every policy to authenticated', () => {
     const policies = sql.match(/create policy [\s\S]*?for (select|insert|update|delete) to \w+/g) ?? [];
-    expect(policies.length).toBeGreaterThanOrEqual(20);
+    expect(policies.length).toBeGreaterThanOrEqual(19);
     for (const block of policies) {
       expect(block).toContain('to authenticated');
     }
@@ -689,9 +692,10 @@ describe('RLS coverage', () => {
   });
 
   it('lets only admins insert weeks, teams and matches', () => {
-    expect(policy('weeks_insert')).toContain('public.is_group_admin(group_id)');
-    expect(policy('teams_insert')).toContain('public.is_group_admin(public.week_group_id(week_id))');
-    expect(policy('matches_insert')).toContain('public.is_group_admin(group_id)');
+    for (const name of ['weeks_insert', 'teams_insert', 'matches_insert']) {
+      expect(sql).not.toContain(`create policy ${name}`);
+    }
+    expect(fn('open_week')).toContain('public.is_group_admin');
   });
 });
 
